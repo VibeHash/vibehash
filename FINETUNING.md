@@ -119,8 +119,9 @@ vibehash job download
   fitted to the base and not to the fine-tune.
 
 What isn't done yet:
-- A CUDA worker's step hasn't been held against the CPU referee on a decision
-  model yet (the referee's entries are measured on CPU steps).
+- The referee is measured on a tiny Laya-shaped model, on the CPU and on one
+  GPU (an RTX 4070 SUPER). Other GPU generations and the real Laya's sizes
+  aren't measured yet.
 - Laya's default `rlcd` loss isn't here. Its random noise would have to be
   drawn the same way in every replay.
 - Nobody has measured a fine-tune of the real Laya on a test network

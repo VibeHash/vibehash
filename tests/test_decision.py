@@ -464,7 +464,7 @@ class RefereeTests(unittest.TestCase):
     every tile of every op of an honest CPU step passes, and one number changed by 0.1% is caught, as
     tests/test_dispute.py's RefereeTests check a language model's."""
 
-    def judge_step(self, targets=None, every=1):
+    def judge_step(self, targets=None, every=1, device="cpu"):
         from vibehash import dispute, merkle, referee
         from vibehash.decision_program import DecisionProgram
         from vibehash.decision_tracer import DecisionExecutor
@@ -474,22 +474,25 @@ class RefereeTests(unittest.TestCase):
         tiny = TinyLaya(tmpdir(self)).use(self)
         data = tiny.dataset(20)
         spec = tiny.spec(seq_len=data.train_ids.shape[1], **({"targets": targets} if targets else {}))
-        rt = finetune.runtime(spec, data, "cpu")
+        rt = finetune.runtime(spec, data, device)
+        if device != "cpu":
+            from vibehash import compute
+            compute.TorchBackend(device)  # a worker's settings: no TF32, deterministic kernels
         prog = DecisionProgram(spec, data, 1e-2, 2, 5)
         theta = spec.init_params()
         theta[spec.parts[0]] = np.random.default_rng(0).normal(0, 0.05, spec.n_adapter)
-        st = {k: torch.from_numpy(np.ascontiguousarray(v)) for k, v in split_theta(spec, theta).items()}
+        st = {k: torch.from_numpy(np.ascontiguousarray(v)).to(device) for k, v in split_theta(spec, theta).items()}
         outside = dispute.Outside(spec, data, TorchWeights(rt.model))
         ex = DecisionExecutor(rt, spec, prog, room=0)
         honest = caught = tampered = 0
         kinds = set()
         for k, op in enumerate(prog.step(0).ops()):
-            before = {n: t.numpy().copy() for n, t in st.items()}
+            before = {n: t.cpu().numpy().copy() for n, t in st.items()}
             ex.run(op, st)
             if not op.out or k % every:
                 continue
             kinds.add(op.kind)
-            out = st[op.out].numpy().reshape(-1)
+            out = st[op.out].cpu().numpy().reshape(-1)
             x = dispute.Inputs({n: tuple(a.shape) for n, a in before.items()}, outside, full=before)
             for leaf in range(merkle.n_leaves(*op.shape)):
                 said = out[leaf * merkle.LEAF:(leaf + 1) * merkle.LEAF]
@@ -512,6 +515,17 @@ class RefereeTests(unittest.TestCase):
         self.assertGreater(caught, 0.98 * tampered)
         self.assertEqual(referee.DECISION - kinds, set(), "a step runs every kind of a decision model's")
         self.assertFalse(kinds - set(referee.OPS) - {"free"}, "every kind a step runs has an entry")
+
+    @unittest.skipUnless(torch is not None and torch.cuda.is_available(), "needs a CUDA GPU")
+    def test_a_cuda_step_passes_the_cpu_referee(self):
+        """A worker's GPU differs from the CPU in the last bits of every op, and CUDA's erff isn't the C library's:
+        an honest CUDA step must still pass, or an honest Laya worker would lose a dispute to a CPU checker."""
+        from vibehash import referee
+
+        honest, caught, tampered, kinds = self.judge_step(device="cuda")
+        self.assertGreater(honest, 500)
+        self.assertGreater(caught, 0.98 * tampered)
+        self.assertEqual(referee.DECISION - kinds, set())
 
     def test_erf_is_the_c_librarys(self):
         import math

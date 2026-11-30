@@ -1034,8 +1034,10 @@ written as decision_tracer.py computes them, with the same running error analysi
 Its weights are f16, which decode to float64 exactly. Measured on a tiny Laya-shaped model's honest CPU step
 (tests/test_decision.py, RefereeTests): all 4,571 tiles of all 37 op kinds pass, and 4,174 of the 4,178 tiles with one
 number changed by 0.1% are caught. In the protocol test a cheat that stays inside Adam's bound (half trained, half
-extrapolated) now loses its dispute and is slashed, where its dispute used to end unchecked. Not measured yet: a
-CUDA worker's step against the CPU referee on a decision model (the language model's is: tests/test_dispute.py).
+extrapolated) now loses its dispute and is slashed, where its dispute used to end unchecked. A worker's CUDA step
+passes the same CPU referee (2026-11-30, an RTX 4070 SUPER, no TF32): all 4,571 tiles pass, and the same 4,174 of
+4,178 changed tiles are caught (`test_a_cuda_step_passes_the_cpu_referee`, as tests/test_dispute.py has for the
+language model). That is one GPU on a tiny model; other GPU generations and the real Laya's sizes aren't measured.
 
 **Gated.** Only a chain whose genesis takes decision models can hold such a job. The genesis says
 `"decision": true`, which becomes the memo `ledger.DECISION_GATE`, and every new `testnet` has it.
