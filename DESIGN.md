@@ -1491,7 +1491,12 @@ point 3):
   the two signatures, about 1 KB. A proposal's signature covers its block id,
   not the block, so no block is needed. Anyone may send one; a validator
   sends what its own engine catches, from its own key, once per offender.
-  The ledger checks both signatures against its own chain id, that the
+  The engine also catches a pair that arrives after the height is decided:
+  for the height it just left, it keeps the first vote of each validator in
+  each round that has votes, once the signature checks, so a second vote
+  that differs is still a double-sign. The slowest validator's votes always
+  arrive that late. This is how a node finds evidence, not a chain rule, so
+  blocks and the `evidence` transaction are unchanged. The ledger checks both signatures against its own chain id, that the
   height is on the chain (or is the block's own) and at most
   `EVIDENCE_WINDOW` (20) heights back, and that the signer had a vote at that
   height (`State.voters`: who voted on each recent height, kept from the

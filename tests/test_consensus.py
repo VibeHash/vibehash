@@ -180,6 +180,36 @@ class EngineTests(unittest.TestCase):
         honest.receive(forged, net.now)
         self.assertEqual(len(honest.evidence), 1)
 
+    def test_a_double_sign_whose_two_votes_both_arrive_after_the_decision_is_still_caught(self):
+        """The cheater is the slowest validator: both of its precommits reach validator 0 once the other three have
+        decided without it. The first is kept for the height just left, so the second is still a double-sign. It used
+        to be dropped with nothing to compare it with, and the cheater kept its stake (CI, 2026-11-29). A forged vote
+        isn't kept, so it can't make the real one look like a second, and a round with no votes keeps none."""
+        net, cheat, held = Net(4), 3, []
+
+        def slow(frm, to, msg):
+            if frm == cheat and to == 0 and msg["type"] == "precommit" and msg["height"] == 0:
+                if msg["block"] is not None and not held:
+                    held.extend([msg, vote(net.keys[cheat], CHAIN, "precommit", 0, msg["round"], "something-else")])
+                return None  # (and every re-send of it)
+            return msg
+        net.link = slow
+        net.run(60, until=lambda: min(net.heights()) >= 1)
+        honest = net.engines[0]
+        real, other = held
+        self.assertEqual((honest.height, honest.evidence), (1, []))  # decided without the cheater's vote
+        honest.receive(dict(other, sig=real["sig"]), net.now)  # a signature that doesn't cover it
+        honest.receive(real, net.now)
+        self.assertEqual(honest.evidence, [], "the forgery wasn't kept, and the real vote has nothing to differ from")
+        with self.assertLogs("vibehash.consensus", "WARNING"):
+            honest.receive(other, net.now)
+        [(first, second)] = honest.evidence
+        self.assertEqual((first["type"], first["height"], first["round"]), ("precommit", 0, real["round"]))
+        self.assertEqual((first["block"], second["block"]), (real["block"], "something-else"))
+        for block in ("x", "y"):
+            honest.receive(vote(net.keys[cheat], CHAIN, "precommit", 0, real["round"] + 5, block), net.now)
+        self.assertEqual(len(honest.evidence), 1)
+
     def test_a_block_validators_locked_on_is_proposed_again_by_the_next_proposer(self):
         net = Net(4)
         order = [net.index[a] for a in net.engines[0].order]
