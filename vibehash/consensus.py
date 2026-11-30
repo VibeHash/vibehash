@@ -426,9 +426,13 @@ class Engine:
         """A message for the height we just moved on from. It can't change anything now, but if its validator already
         sent us a different vote (or proposal) for that round, the two are a double-sign, kept as evidence like one
         caught in time. A cheater's second precommit used to escape whenever the others had decided before it arrived.
-        Nothing is worked out (a proposal's block id, a signature) unless there's an earlier message it could
-        conflict with."""
+        A validator's first late vote in a round is kept too, once its signature checks, so a second one that differs
+        is still caught: the slowest validator's votes always arrive late, and a double-signer whose two votes both did
+        used to escape (2026-11-29, seen in CI). Only rounds the height already has votes in keep one, one a validator,
+        so nothing a sender makes up grows them. A proposal's block id isn't worked out unless there's an earlier
+        proposal it could conflict with."""
         _, validators, votes, proposals = self.previous
+        kept = have = None
         try:
             pub, sig = bytes.fromhex(msg["pubkey"]), bytes.fromhex(msg["sig"])
             addr = address_of(pub)
@@ -444,18 +448,25 @@ class Engine:
                     return
                 signed = _signed_part(self.chain_id, kind, height, round_, block_id, valid_round)
             else:
-                have = votes[kind].get(round_, {}).get(addr)
-                block_id = msg["block"]
-                if have is None or have[0] == block_id or (block_id is not None and not isinstance(block_id, str)):
+                kept, block_id = votes[kind].get(round_), msg["block"]
+                if kept is None or (block_id is not None and not isinstance(block_id, str)):
                     return
-                earlier = _compact(have[1], have[0])
+                have = kept.get(addr)
+                if have is not None and have[0] == block_id:
+                    return  # the vote we have (validators re-send theirs)
                 signed = _signed_part(self.chain_id, kind, height, round_, block_id)
         except (KeyError, TypeError, ValueError, AttributeError):
             return
-        if verify(pub, signed, sig):
-            self._record(earlier, _compact(msg, block_id))
-            log.warning("validator %s sent conflicting %ss in round %d at height %d (after it was decided)",
-                        addr, kind, round_, height)
+        if not verify(pub, signed, sig):
+            return
+        if kept is not None:
+            if have is None:
+                kept[addr] = (block_id, msg)
+                return
+            earlier = _compact(have[1], have[0])
+        self._record(earlier, _compact(msg, block_id))
+        log.warning("validator %s sent conflicting %ss in round %d at height %d (after it was decided)",
+                    addr, kind, round_, height)
 
     def _keep(self, key: tuple, msg: dict) -> None:
         """Hold a validator's message for a later height until we get there, within the FUTURE_* bounds. `key` is
