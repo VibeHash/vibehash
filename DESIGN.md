@@ -1039,13 +1039,29 @@ passes the same CPU referee (2026-11-30, an RTX 4070 SUPER, no TF32): all 4,571 
 4,178 changed tiles are caught (`test_a_cuda_step_passes_the_cpu_referee`, as tests/test_dispute.py has for the
 language model). That is one GPU on a tiny model; other GPU generations and the real Laya's sizes aren't measured.
 
-**Gated.** Only a chain whose genesis takes decision models can hold such a job. The genesis says
-`"decision": true`, which becomes the memo `ledger.DECISION_GATE`, and every new `testnet` has it.
+**On every chain from block version 5 (2026-11-30).** Until the referee had these entries, only a chain whose
+genesis took decision models could hold such a job: the genesis said `"decision": true`, which becomes the memo
+`ledger.DECISION_GATE`. Now a block of version `ledger.DECISION_VERSION` (5) or later may post one on any chain,
+`vibehash-public-1` included. Before version 5 the gate still decides, so every older block keeps its meaning:
+- On a chain without the gate, a block before version 5 that posts a decision job is invalid, as it always was. A
+  node from before refuses it too: it reads the spec as a fine-tune of an unknown family.
+- On a gated chain (a local `testnet` made by unreleased code), such a block stays valid.
+- A starter decision job still needs the gate. It sits in the genesis, which has no block version to go by.
 
-This needs no block version. On a chain without the gate, a decision job's post_job is refused by the new rule. A
-node from before refuses it too: it reads the spec as a fine-tune of an unknown family. So every block of every
-existing chain is valid or invalid exactly as before. A node from before can't join a gated chain by mistake, since
-it refuses the first block that posts a decision job.
+Why version 5 and not a new version 6: version 5 is unreleased. 0.5.28 makes version-4 blocks and refuses version 5
+outright, so no version-5 block exists on any network a release runs. Version 5 already carries fine-tune check
+rule 3 and the cut of DeepSeek jobs (RETIRED_VERSION). A node that knows version 5 but not this rule would be
+unreleased code from between those changes and this one.
+
+What it takes on the public network: every validator upgraded to a release with version 5 before the first block of
+it, as for any version bump. `job post` for a decision job checks the network's tip: it refuses a network whose
+blocks are still version 4 and whose genesis has no gate, before it fetches anything.
+
+What isn't measured yet, and is the risk this takes: the referee's bounds for these ops were measured on a tiny
+Laya-shaped model, on the CPU and on one GPU (above). An honest worker on another GPU generation, or at the real
+Laya's sizes, could round differently enough to lose a dispute it should win, as fine-tunes did across GPU
+generations before rule 3 (GitHub issue 85). The first public decision jobs should be watched for disputes that end
+against honest work.
 
 ---
 

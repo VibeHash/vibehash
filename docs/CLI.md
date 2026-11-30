@@ -273,7 +273,7 @@ Flags:
 - `--economics {mainnet,testnet}`: issuance schedule: testnet (fast halvings, for trying things) or mainnet (Bitcoin-like, ~4-year halvings on a busy network); either way only rounds that pay for work mint, and halvings count them. Default: `testnet`.
 - `--bootstrap ADDR=VIBE`: stake for a first validator that votes but can never be withdrawn or spent; burned if it leaves.
 - `--no-earn-in`: require workers to be given stake; by default they can start with none and earn it.
-- `--decision`: let fine-tunes of System 1 decision models like Laya run on this network ("decision": true), a prototype for test networks; it can't be turned on later.
+- `--decision`: let fine-tunes of System 1 decision models like Laya run on this network from its first block ("decision": true), and allow a starter decision job; every network takes them from block version 5.
 - `--starter-job SPEC.json`: a job on chain from block one, owned by nobody, paying only new coins (fee 0), so the network can mine with no starting coins; a spec as `vibehash job template` writes.
 
 Examples:

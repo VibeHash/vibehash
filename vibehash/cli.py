@@ -44,7 +44,7 @@ from . import fees
 from . import wallet as wallets
 from .client import MIN_CLIENT, NodeClient, NodeError, WorkerClient, job_ids, too_old
 from .crypto import AddressError, KeyPair, checksummed, parse_address
-from .ledger import UNBONDING_ROUNDS, Block, Chain
+from .ledger import DECISION_VERSION, UNBONDING_ROUNDS, Block, Chain
 from .model import ModelSpec
 from .tasks import SYN_PER_VIBE, InvalidJob, TrainingJob
 from .watch import DEFAULT_PORT as WATCH_PORT
@@ -1343,9 +1343,12 @@ def _decision(a, ref: str) -> None:
         return ask("Check them now?", a.yes)
     url = node_of(a)
     node = NodeClient(url)
-    if node.get("/genesis").get("decision") is not True:  # checked first: on any other network nothing is fetched
-        sys.exit(f"error: {url}'s network doesn't take decision models' fine-tunes yet: they're a prototype, for test "
-                 f"networks whose genesis says \"decision\": true (a new `{prog()} testnet` does)")
+    # Checked first, so nothing is fetched for a network that would refuse the job (ledger.DECISION_VERSION).
+    tip_version = int(node.get("/status").get("tip_version") or 0)
+    if tip_version < DECISION_VERSION and node.get("/genesis").get("decision") is not True:
+        sys.exit(f"error: {url}'s network doesn't take decision models' fine-tunes yet: its blocks are version "
+                 f"{tip_version}, and they need version {DECISION_VERSION}, which its validators make once they've "
+                 "all upgraded")
     print(f"Reading {src.name} with {ref}'s tokenizer, in Laya's layout…", file=sys.stderr)
     try:
         descriptions = decision.read_descriptions(a.labels) if a.labels else None
@@ -2407,8 +2410,9 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--no-earn-in", dest="earn_in", action="store_false",
                    help="require workers to be given stake; by default they can start with none and earn it")
     p.add_argument("--decision", action="store_true",
-                   help="let fine-tunes of System 1 decision models like Laya run on this network (\"decision\": true), "
-                        "a prototype for test networks; it can't be turned on later")
+                   help="let fine-tunes of System 1 decision models like Laya run on this network from its first block "
+                        "(\"decision\": true), and allow a starter decision job; every network takes them from block "
+                        "version 5")
     p.add_argument("--starter-job", action="append", metavar="SPEC.json",
                    help="a job on chain from block one, owned by nobody, paying only new coins (fee 0), so the "
                         "network can mine with no starting coins; a spec as `vibehash job template` writes")

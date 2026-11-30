@@ -52,8 +52,9 @@ EARN_IN = "earn-in"  # genesis memo: workers may start with no stake and earn it
 # testnets and tests were ever made with it; the public network never was.
 ES_GATE = "es-prototype"
 # Genesis memo: the chain takes fine-tunes of System 1 decision models, like Laya (decision.py), whose ops the referee
-# checks (referee.DECISION). Only a chain made with this memo can hold one. A node from before them reads a decision spec
-# as a fine-tune of an unknown family and refuses the block that posts one.
+# checks (referee.DECISION), from its first block. From DECISION_VERSION every chain takes them, so the memo now matters
+# only for blocks before that version and for a starter decision job, which sits in the genesis. A node from before
+# them reads a decision spec as a fine-tune of an unknown family and refuses the block that posts one.
 DECISION_GATE = "decision-prototype"
 EVO_GENESIS = ('this genesis takes Evo (evolution strategies) jobs ("es": true), and Evo was removed from VibeHash after '
                f"{RETIRED_IN}: run that chain with 0.5.28, or start a new one without it")
@@ -85,8 +86,11 @@ STARTER_ESCROW = 1
 #      one differently; now it refuses the block, and its workers are told to upgrade (client.too_old).
 #      Also from 5 (RETIRED_VERSION): no DeepSeek job is posted and no round of one is sealed. That kind of job was cut
 #      (tasks.RetiredJob); the two the public network posted, and their rounds, still apply in the blocks they're in.
+#      Also from 5 (DECISION_VERSION): any chain takes a decision model's fine-tune (decision.py), now that the referee
+#      checks its ops (referee.DECISION). Before, only a chain whose genesis said so (DECISION_GATE) could hold one.
 VERSION = 5
 RETIRED_VERSION = 5
+DECISION_VERSION = 5
 FINETUNE_VERSION = 3
 ACCOUNTABILITY_VERSION = 4
 # A join or leave in block h takes effect at height h + VALIDATOR_DELAY: the validators voting on that block are the
@@ -562,9 +566,9 @@ def _apply_user_tx(s: State, tx: Tx, height: int, chain_id: str, version: int,
         else:
             if job.finetune and version < FINETUNE_VERSION:
                 raise InvalidBlock(f"a fine-tune can be posted only in a block of version {FINETUNE_VERSION} or later")
-            if job.decision and not s.decision:
-                raise InvalidBlock("a decision model's fine-tune is a prototype: only a chain whose genesis takes them "
-                                   '("decision": true) can hold one')
+            if job.decision and version < DECISION_VERSION and not s.decision:
+                raise InvalidBlock(f"a decision model's fine-tune can be posted only in a block of version "
+                                   f'{DECISION_VERSION} or later, or on a chain whose genesis takes them ("decision": true)')
         if job_id in s.jobs:
             raise InvalidBlock("job id already used")
         s._debit(tx.sender, tx.amount)

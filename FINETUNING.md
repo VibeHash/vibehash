@@ -85,10 +85,10 @@ pass and gives each option a probability, in about 20 ms. It doesn't write
 text. [Laya](https://huggingface.co/convaiinnovations/laya) is one: a
 ModernBERT-large encoder with a small decision head, 421M weights, Apache-2.0.
 The network fine-tunes it with the same jobs, units, checks and averaging as
-a language model (DESIGN.md §8, "Decision models"). For now it runs on local
-test networks only: their genesis says `"decision": true`, and a new
-`vibehash testnet` has it. Disputes over its units can't be refereed yet,
-which is why.
+a language model (DESIGN.md §8, "Decision models"). It runs on any network
+whose blocks are version 5 or later, which they are once its validators have
+all upgraded. A network still on version 4 takes it only if its genesis says
+`"decision": true`, as a new `vibehash testnet`'s does.
 
 ```bash
 vibehash testnet --job none --workers 3 --device cuda
