@@ -132,23 +132,28 @@ class SpecTests(unittest.TestCase):
 
 
 class GateTests(unittest.TestCase):
-    """A decision model's fine-tune is a prototype: only a chain whose genesis takes them holds one."""
+    """From block version 5 every chain holds a decision model's fine-tune; before it, only a chain whose genesis takes
+    them (tests/test_rules_v5.py, DecisionJobTests)."""
 
-    def test_refused_without_the_gate_and_taken_with_it(self):
-        from vibehash.ledger import VERSION, _apply_user_tx
+    def test_before_version_5_only_with_the_gate(self):
+        from vibehash.ledger import DECISION_VERSION, VERSION, _apply_user_tx
 
         req = KeyPair.generate(b"req")
         job = job_of(budget=5 * VIBE)
         tx = Tx.signed(req, "post_job", "system", job.budget, 0, job.spec_json(), chain_id="t")
         for gate in (False, True):
-            s = copy.deepcopy(Chain({req.address: 100 * VIBE}, chain_id="t", decision=gate).state)
-            self.assertEqual(s.decision, gate)
+            chain = Chain({req.address: 100 * VIBE}, chain_id="t", decision=gate)
+            self.assertEqual(chain.state.decision, gate)
+            s = copy.deepcopy(chain.state)
+            _apply_user_tx(s, tx, 1, "t", VERSION)
+            self.assertIn("laya-ft", s.jobs)
+            s = copy.deepcopy(chain.state)
             if gate:
-                _apply_user_tx(s, tx, 1, "t", VERSION)
+                _apply_user_tx(s, tx, 1, "t", DECISION_VERSION - 1)
                 self.assertIn("laya-ft", s.jobs)
             else:
                 with self.assertRaisesRegex(InvalidBlock, "decision"):
-                    _apply_user_tx(s, tx, 1, "t", VERSION)
+                    _apply_user_tx(s, tx, 1, "t", DECISION_VERSION - 1)
 
     def test_the_genesis_says_so(self):
         g = {"chain_id": "t", "allocations": {}, "decision": True}

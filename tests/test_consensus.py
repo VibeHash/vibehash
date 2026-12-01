@@ -405,9 +405,10 @@ if __name__ == "__main__":
 
 
 class DecisionGateTests(unittest.TestCase):
-    """Decision models' fine-tunes (decision.py) came without a block version: on a chain whose genesis doesn't take them
-    (ledger.DECISION_GATE), a node with them refuses their post_job at every block version, as a node from before does
-    (it reads the spec as a fine-tune of an unknown family), so no existing chain's blocks change meaning."""
+    """Decision models' fine-tunes (decision.py): from block version 5 (ledger.DECISION_VERSION) every chain takes their
+    post_job. In a block before it, only a chain whose genesis says so (ledger.DECISION_GATE) does: elsewhere a node with
+    them refuses it, as a node from before does (it reads the spec as a fine-tune of an unknown family), so no block
+    from before version 5 changes meaning."""
 
     def setUp(self):
         from vibehash import decision
@@ -434,13 +435,24 @@ class DecisionGateTests(unittest.TestCase):
             _apply_user_tx(s, self.tx, 1, "t", version)
         return s
 
-    def test_refused_at_every_version_without_the_gate_and_by_a_node_from_before(self):
-        from vibehash.ledger import VERSION
+    def test_refused_before_version_5_without_the_gate_and_by_a_node_from_before(self):
+        from vibehash.ledger import DECISION_VERSION, VERSION
 
         for version in range(1, VERSION + 1):
             for before in (False, True):
+                if version >= DECISION_VERSION and not before:
+                    continue
                 with self.assertRaises(InvalidBlock, msg=(version, before)):
                     self.apply(False, version, before)
+
+    def test_taken_on_any_chain_from_version_5(self):
+        from vibehash.ledger import DECISION_VERSION, VERSION
+
+        self.assertEqual(DECISION_VERSION, 5)
+        for version in range(DECISION_VERSION, VERSION + 1):
+            self.assertIn("laya", self.apply(False, version).jobs)
+        with self.assertRaisesRegex(InvalidBlock, "version 5 or later"):
+            self.apply(False, DECISION_VERSION - 1)
 
     def test_taken_on_a_gated_chain(self):
         from vibehash.ledger import FINETUNE_VERSION, VERSION

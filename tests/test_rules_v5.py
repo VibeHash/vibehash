@@ -286,3 +286,43 @@ class RetiredJobTests(unittest.TestCase):
         with self.assertRaisesRegex(InvalidBlock, "run that chain with 0.5.28"):
             apply_block(ledger.State(), genesis, "x", None)
         Chain.from_genesis({"chain_id": "a-plain-net", "allocations": {LEAD.address: 1}})  # (one without it is fine)
+
+
+# --- decision models' fine-tunes on any chain ------------------------------------------------------------------------
+
+class DecisionJobTests(unittest.TestCase):
+    """From block version 5 any chain takes a fine-tune of a decision model like Laya (ledger.DECISION_VERSION), now
+    that the referee checks its ops (referee.DECISION). Before, only a chain whose genesis said "decision": true could,
+    and vibehash-public-1's genesis doesn't."""
+
+    def setUp(self):
+        from vibehash import decision
+
+        dims = {"family": "laya", "vocab": 50368, "hidden": 1024, "layers": 28, "heads": 16, "ffn": 2624, "window": 64,
+                "every": 3, "head_layers": 2}
+        spec = decision.DecisionSpec(base="hf:convaiinnovations/laya@" + "8" * 40, manifest="a" * 64, dims=dims)
+        job = TrainingJob("laya", "", budget=5 * V, fee_per_round=V, spec=spec,
+                          data_source={"kind": "tokens", "sha256": "b" * 64}, lr=2e-4, batch_size=16, steps_per_unit=16,
+                          checkpoint_every=4, tolerance=1e-4, max_update_ratio=1.0)
+        self.memo = job.spec_json()
+
+    def post(self, c: Chain) -> Tx:
+        return Tx.signed(LEAD, "post_job", SYSTEM, 5 * V, c.next_nonce(LEAD.address), self.memo, c.chain_id)
+
+    def test_a_chain_whose_genesis_never_took_them_takes_one_from_version_5(self):
+        c = _chain()
+        self.assertFalse(c.state.decision, "a genesis without \"decision\", like vibehash-public-1's")
+        with self.assertRaises(InvalidBlock):
+            _seal(c, [self.post(c)], version=4)
+        c.check_tx(self.post(c), [])  # (the mempool checks at the current version)
+        _seal(c, [self.post(c)], version=5)
+        self.assertEqual((c.state.escrow["laya"], c.state.job_owner["laya"]), (5 * V, LEAD.address))
+        self.assertEqual(c.state.balance(LEAD.address), 995 * V)
+        self.assertTrue(c.validate())
+
+    def test_a_starter_decision_job_still_needs_the_genesis_to_say_so(self):
+        """A starter job sits in the genesis, which has no block version to go by."""
+        starter = json.dumps({**json.loads(self.memo), "fee_per_round": 0}, sort_keys=True, separators=(",", ":"))
+        with self.assertRaisesRegex(InvalidBlock, "decision"):
+            Chain({LEAD.address: V}, chain_id="t", starter_jobs=[starter])
+        self.assertIn("laya", Chain({LEAD.address: V}, chain_id="t", starter_jobs=[starter], decision=True).state.jobs)
