@@ -221,6 +221,11 @@ class SelfTestTests(Home):
         why = ("job pilot waits: a fine-tune's work is checked by workers, so it needs 2 staked workers with 7.8 GB of "
                "GPU memory each (one to train a unit, one to check it), and 0 registered. Workers earn their stake on "
                "other jobs first")
+        # "pilot" isn't on this chain, and the node's job choice drops a waiting line for a job with no budget, so the
+        # choice is stubbed out: this test is about how selftest words the line, not about the coordinator.
+        stub = mock.patch.object(node.coord, "active_job_id", lambda: None)
+        stub.start()
+        self.addCleanup(stub.stop)
         with node.coord.lock:
             node.coord.waiting["pilot"] = why
         wallets.save(KeyPair.generate(b"newcomer"), self.home / "wallet.json", None)
