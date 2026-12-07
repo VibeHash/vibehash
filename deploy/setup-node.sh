@@ -44,6 +44,12 @@
 # genesis, so they don't go with --follow. The server starts as a follower; it becomes a validator only by staking
 # and joining (`vibehash validator join`), which the last lines say how to do.
 #
+# --model-access owner lets only a job's owner and the validators download its finished weights from this node (a
+# signed request; starter jobs and jobs whose spec says "public" stay open). The default, public, lets anyone. It is
+# this node's policy, not a chain rule: every node serves the weights it holds, so the weights stay closed only where
+# every node of the network runs owner. Workers still get the training data and the checkpoints they train and check.
+# The choice is kept in NODE_MODEL_ACCESS in /etc/vibehash/env, so running this again without the flag keeps it.
+#
 # --trust-proxy-dns skips the check that the domain points at this server: for a domain behind a proxy whose answers
 # the check can't recognise (Cloudflare with "Always Use HTTPS" and more), when you know the record is right.
 #
@@ -53,7 +59,7 @@
 set -euo pipefail
 
 DOMAIN="" EMAIL="" FUND="" CHAIN_ID="vibehash-public-1" ECONOMICS="mainnet" NAME="" PORT=443 TOR="" STAKES=() TRUST_DNS=""
-FOLLOW="" GENESIS_HASH="" SHAPES=""  # SHAPES: an option that only shapes a new genesis was given
+FOLLOW="" GENESIS_HASH="" SHAPES="" MODEL_ACCESS=""  # SHAPES: an option that only shapes a new genesis was given
 while [ $# -gt 0 ]; do
   case "$1" in
     --domain) DOMAIN="$2"; shift 2 ;;
@@ -68,15 +74,17 @@ while [ $# -gt 0 ]; do
     --trust-proxy-dns) TRUST_DNS=1; shift ;;
     --follow) FOLLOW="${2%/}"; shift 2 ;;
     --genesis-hash) GENESIS_HASH="$2"; shift 2 ;;
+    --model-access) MODEL_ACCESS="$2"; shift 2 ;;
     *) echo "unknown option: $1"; exit 1 ;;
   esac
 done
 if [ -z "$DOMAIN" ]; then
   echo "usage: bash setup-node.sh --domain node.example.org [--fund vibe1...=VIBE] [--email you@example.org]"
   echo "       [--name NAME --port PORT --chain-id ID] [--stake vibe1...=VIBE] [--enable-tor] [--trust-proxy-dns]"
-  echo "       [--follow https://a-node-of-the-network --genesis-hash HEX]"
+  echo "       [--follow https://a-node-of-the-network --genesis-hash HEX] [--model-access public|owner]"
   exit 1
 fi
+[[ -z "$MODEL_ACCESS" || "$MODEL_ACCESS" =~ ^(public|owner)$ ]] || { echo "--model-access takes public or owner"; exit 1; }
 [[ -z "$NAME" || "$NAME" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || { echo "--name takes lowercase letters, digits and dashes"; exit 1; }
 [[ "$PORT" =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || { echo "--port takes a port number"; exit 1; }
 if [ -n "$FOLLOW" ]; then
@@ -149,6 +157,19 @@ add_env() { grep -q "^$1=" "$ETC/env" || printf '# %s\n%s=\n' "$2" "$1" >> "$ETC
 add_env BACKUP_RCLONE_REMOTE "an rclone remote path the daily backup sends the chain and the blobs to, such as spaces:vibehash-backups/public-1 (made with: rclone config --config $ETC/rclone.conf)"
 add_env ALERT_WEBHOOK "a Discord, Slack or ntfy webhook URL that is told when a backup or the health check fails"
 set -a; . "$ETC/env"; set +a
+# Who may download a job's finished weights. Kept in the env file, so an upgrade that doesn't repeat --model-access
+# keeps the choice instead of quietly opening the weights again. Replacing a line goes through sed, which writes a
+# new file, so the mode and group are set again after it.
+if [ -n "$MODEL_ACCESS" ] && [ "$MODEL_ACCESS" != "${NODE_MODEL_ACCESS:-}" ]; then
+  if grep -q '^NODE_MODEL_ACCESS=' "$ETC/env"; then
+    sed -i "s/^NODE_MODEL_ACCESS=.*/NODE_MODEL_ACCESS=$MODEL_ACCESS/" "$ETC/env"
+    chgrp vibehash "$ETC/env"; chmod 640 "$ETC/env"
+  else
+    printf '# who may download a job'"'"'s finished weights from this node: public or owner (setup-node.sh --model-access)\nNODE_MODEL_ACCESS=%s\n' "$MODEL_ACCESS" >> "$ETC/env"
+  fi
+fi
+MODEL_ACCESS=${MODEL_ACCESS:-${NODE_MODEL_ACCESS:-public}}
+[[ "$MODEL_ACCESS" =~ ^(public|owner)$ ]] || { echo "NODE_MODEL_ACCESS in $ETC/env is public or owner, not $MODEL_ACCESS"; exit 1; }
 # The admin routes (VIBEHASH_ADMIN_TOKEN, if you put one in $ETC/env) are on a node that listens beyond this computer, and
 # `vibehash node` then refuses to start without an authenticator key. So a token with no key gets one here, kept in the
 # same file and so handed to the node the way the token is (EnvironmentFile). Only when it's absent: running this again
@@ -254,7 +275,7 @@ User=vibehash
 Group=vibehash
 EnvironmentFile=$ETC/env
 WorkingDirectory=$DATA
-ExecStart=$VH node --genesis $GENESIS --wallet $WALLET --data-dir $DATA/data --host 0.0.0.0 --port $PORT --announce $URL --tls-cert $ETC/tls/cert.pem --tls-key $ETC/tls/key.pem $NODE_ARGS $ONION_ARGS
+ExecStart=$VH node --genesis $GENESIS --wallet $WALLET --data-dir $DATA/data --host 0.0.0.0 --port $PORT --announce $URL --tls-cert $ETC/tls/cert.pem --tls-key $ETC/tls/key.pem --model-access $MODEL_ACCESS $NODE_ARGS $ONION_ARGS
 Restart=always
 RestartSec=5
 RestartPreventExitStatus=42
@@ -295,7 +316,7 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 if status=$(curl -fsS "$URL/status" 2>/dev/null); then
-  echo "$status" | python3 -c "import json, sys; s = json.load(sys.stdin); print(f\"network {s['chain_id']}, block {s['height']}\")"
+  echo "$status" | python3 -c "import json, sys; s = json.load(sys.stdin); print(f\"network {s['chain_id']}, block {s['height']}, model access {s.get('model_access', 'public')}\")"
   if [ -n "$FOLLOW" ]; then
     printf '\nDone. The node address is %s, following %s\n  wallet   %s\n  logs:    journalctl -u %s -f\n' "$URL" "$FOLLOW" "$ADDRESS" "$SERVICE"
     printf 'To make it a validator once it has caught up: send its wallet at least 100 VIBE and a little for fees, then\n'
