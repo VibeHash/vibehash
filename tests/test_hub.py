@@ -146,9 +146,11 @@ class FakeHub:
     # --- repos ------------------------------------------------------------------------
 
     def add_commit(self, repo: str, files: dict, *, branch: str = "main", gated: bool = False,
-                   tokens: tuple = (), licence: str = "mit") -> str:
+                   tokens: tuple = (), licence: str | None = "mit", card: dict | None = None) -> str:
         r = self.repos.setdefault(repo, {"commits": {}, "refs": {}, "gated": gated, "tokens": set(tokens),
-                                         "licence": licence})
+                                         "licence": licence, "card": None})
+        if card is not None:
+            r["card"] = card
         commit = hashlib.sha1(f"{repo}:{len(r['commits'])}".encode() + b"".join(sorted(files.values()))).hexdigest()
         r["commits"][commit] = dict(files)
         r["refs"][branch] = commit
@@ -211,8 +213,9 @@ class FakeHub:
         info = {"_id": hashlib.md5(repo.encode()).hexdigest()[:24], "id": repo, "modelId": repo,
                 "author": repo.split("/")[0], "sha": commit, "lastModified": "2026-10-01T00:00:00.000Z",
                 "private": False, "disabled": False, "gated": "manual" if r["gated"] else False,
-                "library_name": "transformers", "tags": ["transformers", "safetensors", f"license:{r['licence']}"],
-                "cardData": {"license": r["licence"]}, "siblings": siblings, "createdAt": "2026-01-01T00:00:00.000Z",
+                "library_name": "transformers",
+                "tags": ["transformers", "safetensors"] + ([f"license:{r['licence']}"] if r["licence"] else []),
+                "cardData": r["card"] if r["card"] is not None else {"license": r["licence"]}, "siblings": siblings, "createdAt": "2026-01-01T00:00:00.000Z",
                 "config": {k: config[k] for k in ("architectures", "model_type") if k in config}}
         if params:
             info["safetensors"] = {"parameters": params, "total": sum(params.values())}
