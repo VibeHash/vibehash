@@ -206,6 +206,52 @@ where it must.
 The command waits for confirmation at every step that downloads or spends.
 `--yes` skips the questions for scripts.
 
+## Checking a model before you use it
+
+```bash
+vibehash hub check org/model
+```
+
+`hub check` reads a model repository without running anything in it, and
+reports what loading it could run and whether its files are what they claim
+(`vibehash/hubcheck.py`). It works on any repository, not only the ones this
+network trains on.
+
+- **Pickles** (`.bin`, `.pt`, `.pth`, `.ckpt`, `.pkl`, `.joblib`, `.dill`) are
+  walked opcode by opcode and never unpickled. Any import other than the
+  tensor-rebuilding functions and plain containers a checkpoint needs fails.
+  So does an import that can't be named without running the file
+  (`EXT1`/`EXT2`/`EXT4`, or a `STACK_GLOBAL` built from anything but plain
+  strings). A pickle that imports only those is a warning, since loading it
+  still takes a pickle loader; a safetensors copy is better. All five pickles
+  of PyTorch's legacy format are walked. Its oldest format, a tar archive,
+  fails, because its pickles aren't read.
+- **PyTorch zips** are read by byte range: the directory and every `.pkl`
+  member, not the tensors. A second pickle or a `.py` file inside is flagged.
+- **NumPy** files are read by their first bytes, as `np.load` reads them. An
+  array whose dtype holds Python objects fails, since
+  `np.load(allow_pickle=True)` unpickles it. That covers every array inside an
+  `.npz`, whatever the member is called, and a `.npy` that is really a pickle
+  is scanned as one.
+- **Remote code**: an `auto_map` in any `config.json`, `tokenizer_config.json`,
+  `preprocessor_config.json` or similar file fails, naming the Python files
+  `trust_remote_code=True` would import, including ones in another repository.
+- **Safetensors** headers are fetched and checked as `hub.py` checks them for
+  training.
+- **Checksums**: a `SHA256SUMS` file is checked line by line. Weights are
+  compared with the sha256 the Hub publishes, so they aren't downloaded.
+- **Pinning**: a branch, a tag or no revision is a warning that names the
+  commit to pin. An adapter whose `adapter_config.json` names its base model
+  without a revision is noted.
+
+It exits 1 on any failure, and with `--strict` on any warning too, so a script
+or CI job can gate on it. `--json` prints the same report for machines. A
+pickle longer than `--max-pickle-mb` (64 by default) is read up to that much,
+and the report says the rest went unchecked. The closing line says "nothing
+found that runs code on load" only when every file it looked at was read in
+full. A Keras `.h5` file, an unrecognised `.bin` or an unread tail is counted
+as not checked instead.
+
 ## Getting the result
 
 ```bash

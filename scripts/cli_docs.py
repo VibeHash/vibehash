@@ -72,6 +72,7 @@ EXAMPLES: dict[str, list[str]] = {
                      "vibehash job download my-chats --merged"],
     "job history": ["vibehash job history fruit-demo --csv fruit-demo.csv"],
     "job template": ["vibehash job template --out job.json", "vibehash job template --gpu"],
+    "hub check": ["vibehash hub check VibeHash/laya-ledgar", "vibehash hub check org/model@main --json --strict"],
     "chain verify": ["vibehash chain verify", "vibehash chain verify --genesis genesis.json"],
 }
 
