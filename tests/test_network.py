@@ -887,6 +887,12 @@ class RerunRoundTest(unittest.TestCase):
         self.assertEqual(c._start_score(9, job), (2.0, 0.25))  # scoring ahead failed: scored when asked
         c.scored.extend([False] * 6)
         self.assertFalse(c._scores_ahead())  # seldom a scorer of late: the work would mostly be wasted
+        del c._round_start
+        c.node = mock.Mock()
+        c.node.get.return_value = {"round": 11, "blob": "0" * 64}
+        with self.assertRaisesRegex(NodeError, "round 10 is over"):  # asked too late: not the next round's start
+            c._round_start(10, job)
+        c.node.download.assert_not_called()
 
     def test_a_check_starts_once_its_own_checkpoints_are_in(self):
         """A checker fetched every task's checkpoints before replaying any: on a slow link, the whole download came

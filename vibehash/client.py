@@ -1217,6 +1217,8 @@ class WorkerClient:
         """The weights this round started from, fetched if it trained nothing this round."""
         if rnd not in self.start_blob:
             p = self.node.get("/round/params")
+            if p.get("round") != rnd:  # (asked late, by a score worked out ahead: the next round's would score wrong)
+                raise NodeError(f"round {rnd} is over; the node is on round {p.get('round')}")
             self.node.download("blob", p["blob"], self.blobs, size=job.checkpoint_bytes)
             self.start_blob[rnd] = p["blob"]
         return self.blobs.load(self.start_blob[rnd], job.wire_dtype, job.spec.n_params)
