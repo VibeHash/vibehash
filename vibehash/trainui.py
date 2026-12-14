@@ -50,6 +50,10 @@ BACKOFF_MAX_S = 30.0
 TIMEOUT_S = 8.0
 LINGER_S = 8.0  # a job that finishes while watched stays on screen this long (and its last round can still land)
 HEAT_S = 4.0  # how long a newly sealed round glows
+# `job watch --stop-when-flat`: the job is cancelled, and what's left of its budget comes back, once held-back loss fell
+# by less than STOP_GAIN of itself in each of its last STOP_ROUNDS trained rounds (flat).
+STOP_GAIN = 0.005
+STOP_ROUNDS = 2
 
 LOSS = rgb(200, 125, 255, True)  # the reveal phase's violet
 GOLD_RGB = (255, 200, 50)
@@ -146,6 +150,27 @@ def safe_base(text) -> str | None:
     return text
 
 
+def flat(rounds, scores_start: bool, gain: float = STOP_GAIN, last: int = STOP_ROUNDS) -> str | None:
+    """Why the job has stopped improving, or None: in each of its last `last` rounds that trained something, held-back
+    loss fell by less than `gain` of itself (or rose). A fine-tune's round is scored on the model it started from
+    (`scores_start`), so a round's training shows in the next round's loss; another job's round is scored after it.
+
+    Measured jobs flatten fast: the everyday-chats job on Qwen3-0.6B fell from 2.461 to 1.189 in its first trained
+    round, then by 3.3%, 1.7%, 0.6% and 0.4% a round (FINETUNING.md), and the network's 2026-11-10 run by 3.3%, 1.6%,
+    0.6% and -0.1%; the first job's budget paid for ten rounds. One scoring swings by about 0.01, so one round
+    isn't enough to stop on: two are asked for."""
+    scored = [r for r in rounds if r.loss is not None]
+    gains = []
+    for a, b in zip(scored, scored[1:]):
+        if (a if scores_start else b).accepted and a.loss > 0:
+            gains.append((a.loss - b.loss) / a.loss)
+    if len(gains) < last or any(g >= gain for g in gains[-last:]):
+        return None
+    shown = ", ".join(f"{g:+.1%}" for g in gains[-last:])
+    return (f"held-back loss changed by {shown} in its last {_n(last, 'trained round')}, less than {gain:.1%} each: "
+            f"it has stopped improving")
+
+
 def parse_job(reply) -> Job:
     d = reply if isinstance(reply, dict) else {}
     spec = d.get("spec") if isinstance(d.get("spec"), dict) else {}
@@ -215,10 +240,13 @@ class JobWatch:
     for the dashboard. Events go to `events`, as (time, level, text), and to each of `listeners`."""
 
     def __init__(self, job_id: str, node_url: str, budget: int | None = None, posted: bool = False, api=None,
-                 base: str | None = None, history=None):
-        """`history`: a records.JobHistory, given each /job reply to keep the job's round-by-round files up to date."""
+                 base: str | None = None, history=None, stop=None):
+        """`history`: a records.JobHistory, given each /job reply to keep the job's round-by-round files up to date.
+        `stop`: (gain, cancel) for `--stop-when-flat`: once the job is flat (flat, at that gain), cancel() is called
+        once, to cancel it; it says what it did, or raises to say why it couldn't."""
         self.job_id, self.url, self.posted = job_id, node_url.rstrip("/"), posted
         self.history = history
+        self.stop = stop
         self.base_hint = safe_base(base)  # the model it fine-tunes, when the poster knows it before the node says
         self.api = api if api is not None else Reader(node_url)
         self.budget_hint = budget if isinstance(budget, int) and not isinstance(budget, bool) and budget > 0 else None
@@ -366,11 +394,26 @@ class JobWatch:
                     before.append(r)
         self.job = job
         self._budget_news(job, now, first=prev is None)
+        self._stop_if_flat(job)
         if self.history is not None:
             why = self.history.update(reply)
             if why and "history" not in self._said:
                 self._said.add("history")
                 self.say(f"couldn't save the job's history: {why}", logging.WARNING)
+
+    def _stop_if_flat(self, job: Job) -> None:
+        """`--stop-when-flat`: cancel a job that still has budget once it has stopped improving (flat), once."""
+        if self.stop is None or not job.escrow or "stopped" in self._said:
+            return
+        why = flat(job.rounds, self.base is not None, self.stop[0])
+        if why is None:
+            return
+        self._said.add("stopped")
+        self.say(f"{self.job_id}'s {why}; cancelling it, so the {_vibe(job.escrow)} left comes back", GOOD)
+        try:
+            self.say(self.stop[1]())
+        except Exception as e:  # noqa: BLE001 - said, not raised: the dashboard goes on, and it can be cancelled by hand
+            self.say(f"couldn't cancel {self.job_id}: {e}; cancel it with `cancel-job {self.job_id}`", logging.WARNING)
 
     def _sealed(self, r: Round, before: list[Round], now: float) -> None:
         accs = [x.acc for x in before if x.acc is not None]
