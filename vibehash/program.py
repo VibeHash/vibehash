@@ -358,7 +358,7 @@ class _Micro:
 
 
 @functools.lru_cache(maxsize=64)
-def dispute_size(spec, batch_size: int, segments: int, per_segment: int) -> tuple[int, int]:
+def dispute_size(spec, batch_size: int, segments: int, per_segment: int, anchored: bool = True) -> tuple[int, int]:
     """(the most moves a dispute over one unit takes, the most bytes of new tensors one split names), from the spec
     alone: a node sizes a round's dispute phase before it has the job's data. A sequence of seq_len tokens stands in
     for the data, since how many ops a layer, the head and Adam have, and their shapes, depend on lengths alone.
@@ -367,10 +367,12 @@ def dispute_size(spec, batch_size: int, segments: int, per_segment: int) -> tupl
     at least, to descend into it), then the evidence. Bytes: what the states at a split's boundaries hold that the
     state before it didn't (the tensors written in a child that are still there at its end): above a sequence, the
     adapters' B, m and v (between steps and segments, and a segment's anchor) or G (between a step's sequences);
-    below, activations."""
+    below, activations. `anchored` counts the anchor's state, which a rule-4 defender's split of a segment names
+    (dispute.play): moves are timed with it. A job's validity is judged without it (tasks.TrainingJob), as it was
+    before there were anchors, so a job that was valid stays valid."""
     if getattr(spec, "kind", None) == "decision":  # a decision model's program (decision_program.py)
         from .decision_program import dispute_size as decision_size
-        return decision_size(spec, batch_size, segments, per_segment)
+        return decision_size(spec, batch_size, segments, per_segment, anchored)
     d, T = dict(spec.dims), spec.seq_len
     config = {"model_type": d["family"], "vocab_size": d["vocab"], "hidden_size": d["hidden"],
               "num_hidden_layers": d["layers"], "num_attention_heads": d["heads"], "num_key_value_heads": d["kv_heads"],
@@ -379,10 +381,11 @@ def dispute_size(spec, batch_size: int, segments: int, per_segment: int) -> tupl
                                  train_mask=np.ones((1, T), dtype=np.uint8))
     p = Program(spec, data, 1e-4, 1, 0)
     micros = [_Micro(p, 0, T, first).atoms() for first in (True, False)]
-    return tree_size(p, micros, spec, batch_size, segments, per_segment)
+    return tree_size(p, micros, spec, batch_size, segments, per_segment, anchored)
 
 
-def tree_size(p: Program, micros: list, spec, batch_size: int, segments: int, per_segment: int) -> tuple[int, int]:
+def tree_size(p: Program, micros: list, spec, batch_size: int, segments: int, per_segment: int,
+              anchored: bool = True) -> tuple[int, int]:
     """dispute_size's arithmetic, from a program and the atoms of its first and later micro-batches."""
     def rounds(n):
         k = 1
@@ -412,6 +415,7 @@ def tree_size(p: Program, micros: list, spec, batch_size: int, segments: int, pe
     g = 4 * spec.n_adapter
     nodes = [m for m in micros] + [a.atoms for m in micros for a in m if isinstance(a, Node)] + [adam]
     # (A segment's split names one state more when its defender anchors it: dispute.play, rule 4.)
-    most = max([(min(K, segments) - 1) * 3 * g, min(K, per_segment) * 3 * g, (min(K, batch_size + 1) - 1) * g]
+    steps = min(K, per_segment) - (0 if anchored else 1)
+    most = max([(min(K, segments) - 1) * 3 * g, steps * 3 * g, (min(K, batch_size + 1) - 1) * g]
                + [split(n) for n in nodes])
     return moves, most

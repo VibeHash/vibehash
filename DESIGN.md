@@ -702,6 +702,10 @@ Checkpoints are three times B's size (27.5 MB for Qwen3-0.6B at rank 16).
     goes on over the program's trace from start to anchor as before. A claim further than rule 3 from the program's
     result loses there; a defender that names a forged anchor, or none, has a trace whose last ops the referee
     refuses. Disputes now cost the defender one op-by-op re-run of a segment, which only disputes ever pay.
+    An anchored split names one state more than a plain one, so moves are timed for it (`program.dispute_size`).
+    A job's validity is still judged by the split without the anchor, as before rule 4, so a job that was valid
+    stays valid and the block that posted it still applies; an anchored split can pass `MAX_SPLIT_BYTES` by one
+    state of B, m and v.
   So the latitude rule 4 gives a cheat is rule 3's: an update off by up to about 1% of a segment's change in B (2%
   where a checker sees it first). Rounds of rules 1 to 3 replay by their own rules; validators refuse a new round
   that isn't rule 4 in a block that isn't version 6 (`tests/test_rules_v6.py`).
