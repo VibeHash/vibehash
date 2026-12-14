@@ -16,7 +16,9 @@ import time
 from types import SimpleNamespace
 import urllib.error
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent import futures
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -51,6 +53,8 @@ MAX_ERROR = 2**16  # of an error reply
 # checkpoint through Tor's few hundred kB/s misses the round's deadline, and JSON never gets near this size.
 BLOB_DIRECT_BYTES = 50 * 1024 * 1024
 MAX_JOBS = 64  # jobs with budget left that open_jobs lists: a node could name thousands
+SCORE_HISTORY = 8  # a worker's last rounds of fine-tunes, by whether it was given a score task in each
+SCORE_AHEAD = 0.5  # the share of them it must have scored in to score the next round's start ahead (_scores_ahead)
 OPEN_EVERY = 30.0  # seconds between a worker mining one job asking whether that job still has budget left
 # Sent with every request, so a node can tell a worker too old for it to upgrade (MIN_CLIENT below). Nodes from before
 # it ignore it, as they ignored urllib's own.
@@ -545,6 +549,11 @@ class WorkerClient:
         # (`worker`, `testnet`), which sets it. `_sealed` keeps the blocks the receipts' audit fetched, for it.
         self.record = _NoLog()
         self._sealed: dict[int, tuple[dict, dict | None]] = {}
+        # A fine-tune's score task, worked out ahead (_prescore): by round, its future (a round's start is the chain's,
+        # whichever attempt at it runs). Whether this worker was given one, a round each, decides whether it does.
+        self.prescores: dict[int, Future] = {}
+        self.scored: deque[bool] = deque(maxlen=SCORE_HISTORY)
+        self._scorer = None  # the thread that scores ahead, made when first needed
 
     @property
     def keys(self) -> KeyPair:
@@ -655,17 +664,56 @@ class WorkerClient:
                 path = self.node.download("dataset", sha, self.datasets)  # hash-checked on arrival
                 job.attach_data(load_dataset(path), sha)
             if job.finetune:  # the base model, fetched once and kept on the GPU (finetune.runtime)
-                self.stats.activity = f"fetching {job.spec.repo} to fine-tune it"
                 log.info("job %s fine-tunes %s: loading it on %s", job_id, job.spec.repo, finetune.device_of(self.backend))
-                def fetching(done: int, total: int, what: str) -> None:
-                    self.stats.activity = f"{what}: {done / 1e9:.2f} / {total / 1e9:.2f} GB"
-                finetune.runtime(job.spec, job.data, finetune.device_of(self.backend), progress=fetching)
+                self._load_base(job)
             self.jobs[job_id] = job
             self.speed[job_id] = self.flops_override or hardware.benchmark(job, 0.5, self.backend)
             where = self.backend.describe() if self.runs_on_gpu(job) else "CPU"
             log.info("job %s (%s, %d weights): %.2f GFLOP/s on %s, %d MB", job_id, job.spec.precision, job.spec.n_params,
                      self.speed[job_id] / 1e9, where, self.memory_for(job))
         return self.jobs[job_id]
+
+    def _load_base(self, job: TrainingJob) -> None:
+        """Load a fine-tune's base model on this worker's device, first letting go of other jobs' models there if
+        they leave too little memory for this one's (_make_room)."""
+        device = finetune.device_of(self.backend)
+        self._make_room(job, device)
+        self.stats.activity = f"fetching {job.spec.repo} to fine-tune it"
+
+        def fetching(done: int, total: int, what: str) -> None:
+            self.stats.activity = f"{what}: {done / 1e9:.2f} / {total / 1e9:.2f} GB"
+        finetune.runtime(job.spec, job.data, device, progress=fetching)
+
+    def _make_room(self, job: TrainingJob, device: str) -> None:
+        """Drop the other base models loaded on `device` when the memory they leave is less than `job` needs. A worker
+        mining every job used to keep each one's model on the GPU for good: Qwen3-0.6B's left a 12 GB card too little
+        for a Qwen3-4B job (11.3 GB), whose every unit then ran out of memory. Models that fit side by side stay, so
+        alternating rounds of two small jobs don't load a model each round; a dropped one loads again when its job
+        next has a round."""
+        have = finetune.loaded(device)
+        if not have or have == {job.spec.manifest}:
+            return
+        free = self._free_mb(device)
+        if free is None or free >= job.memory_mb:
+            return
+        log.info("job %s needs %d MB of %s's memory and %d MB is free: letting go of the other jobs' models there",
+                 job.job_id, job.memory_mb, device, free)
+        finetune.unload(device)
+        import gc
+
+        import torch
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    @staticmethod
+    def _free_mb(device: str) -> int | None:
+        """MB a model could still take on a GPU `device`: free, plus what PyTorch holds but isn't using. None for the
+        CPU, whose models stay (system memory is the operating system's to page)."""
+        if not device.startswith("cuda"):
+            return None
+        import torch
+        free, _ = torch.cuda.mem_get_info(device)
+        return (free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)) // 2**20
 
     def _upload(self, rnd: int, job: TrainingJob, arrays) -> dict[int, str]:
         """Upload checkpoints the node doesn't have yet. Returns {id(array): blob id}."""
@@ -792,6 +840,12 @@ class WorkerClient:
             self.attempt_of[rnd] = s.get("attempt")
             for old in [k for k in self.attempt_of if k < rnd - 100]:
                 del self.attempt_of[old]
+            # What it did in each phase, and the dispute moves the node took, were kept for good: a worker that ran for a
+            # month at 38 s rounds held some 340,000 of them, and looked them up on every poll.
+            for old in [k for k in self.done if k[0] < rnd - 100]:
+                del self.done[old]
+            with self._moves_lock:
+                self.moved = {k for k in self.moved if k[0] >= rnd - 100}
         if rnd is not None and s.get("beacon_commit"):
             self.secret_commits.setdefault((rnd, s.get("attempt")), s["beacon_commit"])
             for old in [k for k in self.secret_commits if k[0] < rnd - 100]:  # rounds we never sent anything in
@@ -829,6 +883,9 @@ class WorkerClient:
             st.rounds += 1
             st.activity = "registered; waiting for work"
             log.info("round %d: registered", rnd)
+            if job.finetune and job.spec.manifest not in finetune.loaded(finetune.device_of(self.backend)):
+                self._load_base(job)  # dropped for another job's model (_make_room): loaded before its units, not in them
+                st.activity = "registered; waiting for work"
             self.record.begin(rnd, attempt=s.get("attempt"), chain_id=s.get("chain_id", ""), job_id=job.job_id,
                               kind="finetune" if job.finetune else "mlp",
                               speed=self.speed[job.job_id], leader=self.node.url)
@@ -888,9 +945,14 @@ class WorkerClient:
                                 self.record.append(rnd, "_unit_flops", u.flops)
                 finally:
                     st.busy = False
+                    for u in units:  # one never committed is never revealed: its checkpoints aren't kept for _tidy
+                        if u not in committed:
+                            self.worker.forget(u.unit_id)
                 st.activity = f"committed {len(committed)} units; waiting for the reveal"
                 log.info("round %d: computed %d units, committed %d", rnd, len(units), len(committed))
             self.units[rnd] = committed  # only committed units get revealed
+            if job.finetune and self._scores_ahead():
+                self._prescore(rnd, job)
         elif phase == "reveal" and s["beacon"]:
             beacon = bytes.fromhex(s["beacon"])
             if self.units.get(rnd):
@@ -911,6 +973,8 @@ class WorkerClient:
         elif phase == "verify":
             absent = self.worker.verifier_behavior == "absent"  # tests only: a checker that never answers
             tasks = [] if absent else self.node.signed(k, "tasks", {"round": rnd})["tasks"]
+            if job.finetune and not absent:
+                self.scored.append(any(t.get("kind") == "score" for t in tasks))
             self.untidy.add(rnd)
             st.activity = "round done; waiting for the block"
             if tasks:  # beside the loop, which goes on to the round's disputes as soon as they open
@@ -948,8 +1012,10 @@ class WorkerClient:
         st.busy = bool(tasks)
         # A worker far from the node spent the phase on round trips, a checkpoint and then a verdict at a time: a pod
         # 150 ms away checked 2 of 9 fruit-demo tasks in its 10 s on test night. Every check's checkpoints now come
-        # down together first, and each verdict goes while the next task is checked; the checking itself stays in turn.
-        self._prefetch(job, [t for t in tasks if t.get("kind", "check") == "check"])
+        # down together, in the order the tasks are checked, and each task starts as soon as its own are in (not once
+        # every task's are: on a slow link that was the whole download before the first replay); each verdict goes
+        # while the next task is checked; the checking itself stays in turn.
+        fetcher, fetching = self._prefetch(job, [t for t in tasks if t.get("kind", "check") == "check"])
         sender = ThreadPoolExecutor(PARALLEL_REQUESTS)
         try:
             for i, t in enumerate(tasks, 1):
@@ -960,11 +1026,13 @@ class WorkerClient:
                 body = {"round": rnd, "task_id": t["task_id"], "ok": True, "bad_segment": None}
                 if kind == "score":
                     st.activity = "scoring the round's starting model on the held-back data"
-                    body["score"] = list(self.worker.score(job, self._round_start(rnd, job)))
+                    body["score"] = list(self._start_score(rnd, job))
                 else:
                     st.activity = f"checking other workers' results ({i} of {len(tasks)})"
                     openings = {}
                     for j, (bid, proof) in blob_openings_in(t["openings"], job.n_segments).items():
+                        if bid in fetching:  # (one writer at a time to a blob's partial file)
+                            futures.wait([fetching[bid]])
                         self.node.download("blob", bid, self.blobs, size=job.checkpoint_bytes)
                         openings[j] = (self.blobs.load(bid, job.wire_dtype, job.spec.n_params), proof)
                     got = self.worker.verify(job, unit_in(t["unit"]), openings, t["segments"],
@@ -978,23 +1046,61 @@ class WorkerClient:
                 st.checked += 1
                 st.checks += 1
         finally:
+            if fetcher is not None:  # (downloads for tasks the phase ended before)
+                fetcher.shutdown(wait=True, cancel_futures=True)
             sender.shutdown(wait=True)  # every verdict sent (or given up on) before the round is called done
             st.busy = False
 
-    def _prefetch(self, job: TrainingJob, tasks: list[dict]) -> None:
-        """Download the checkpoints these check tasks open, several at once. Each blob once (two tasks may open the
-        same checkpoint, and two writers would share its partial file); a failure here is left for the task itself,
-        which downloads what's still missing, and says why if it can't."""
+    def _prefetch(self, job: TrainingJob, tasks: list[dict]) -> tuple[ThreadPoolExecutor | None, dict[str, Future]]:
+        """Start downloading the checkpoints these check tasks open, several at once, in the tasks' order: (the pool,
+        or None, and each blob's download). Each blob once (two tasks may open the same checkpoint, and two writers
+        would share its partial file); a failure here is left for the task itself, which downloads what's still
+        missing, and says why if it can't."""
         try:
             ids = list(dict.fromkeys(bid for t in tasks for bid, _ in blob_openings_in(t["openings"], job.n_segments).values()
                                      if not self.blobs.has(bid)))
         except (WireError, KeyError, TypeError):
-            return  # a malformed task: its own turn in _answer reports it
+            return None, {}  # a malformed task: its own turn in _answer reports it
         if len(ids) < 2:
-            return
+            return None, {}
         self.stats.activity = f"fetching {len(ids)} checkpoints to check"
-        with ThreadPoolExecutor(min(PARALLEL_REQUESTS, len(ids))) as pool:
-            list(pool.map(lambda bid: self._try(self.node.download, "blob", bid, self.blobs, job.checkpoint_bytes), ids))
+        pool = ThreadPoolExecutor(min(PARALLEL_REQUESTS, len(ids)), thread_name_prefix="fetch")
+        return pool, {bid: pool.submit(self._try, self.node.download, "blob", bid, self.blobs, job.checkpoint_bytes)
+                      for bid in ids}
+
+    def _scores_ahead(self) -> bool:
+        """Whether to score the round's start before the verify phase: when this worker was given a score task in at
+        least SCORE_AHEAD of its last rounds (all of them on a network of a few staked workers, since SCORERS score
+        every round), so the work is seldom wasted."""
+        return len(self.scored) >= 2 and sum(self.scored) >= SCORE_AHEAD * len(self.scored)
+
+    def _prescore(self, rnd: int, job: TrainingJob) -> None:
+        """Score the round's starting model now, in a thread of its own, while the round waits on other workers'
+        units and the reveals: the verify phase's score task then takes no time, and the checks start at once. On
+        2026-11-10's three-worker testnet the score was a quarter of the busiest checker's verify phase, and the
+        verify phase half of every round."""
+        if rnd in self.prescores:
+            return
+        if self._scorer is None:
+            self._scorer = ThreadPoolExecutor(1, thread_name_prefix="score")
+        self.untidy.add(rnd)
+
+        def score() -> tuple[float, float]:
+            return tuple(self.worker.score(job, self._round_start(rnd, job)))
+        self.prescores[rnd] = self._scorer.submit(score)
+
+    def _start_score(self, rnd: int, job: TrainingJob) -> tuple[float, float]:
+        """A score task's answer: the score worked out ahead for this round's start if there is one (waited for, if
+        it's still going), else worked out now."""
+        ahead = self.prescores.pop(rnd, None)
+        if ahead is not None:
+            try:
+                got = ahead.result()
+                self.record.add(rnd, scored_ahead=1)
+                return got
+            except Exception:  # noqa: BLE001 - (a download that failed, say): scored here instead, which says why
+                log.debug("round %d: scoring ahead failed; scoring now", rnd, exc_info=True)
+        return self.worker.score(job, self._round_start(rnd, job))
 
     def _verdict(self, rnd: int, kind: str, body: dict) -> None:
         """Send a task's verdict, and note it for the round log once the node has it."""
@@ -1094,9 +1200,11 @@ class WorkerClient:
         """Forget earlier rounds' units, checkpoints and downloads, once their checks and disputes are done (a round's
         disputes come after its verify phase, and read them). Called while a round registers, before it has any."""
         done = [r for r in self.untidy if rnd is None or r < rnd]
-        if not done or (self.checking is not None and self.checking.is_alive()) or self.moving:
+        if (not done or (self.checking is not None and self.checking.is_alive()) or self.moving
+                or any(not f.done() for f in self.prescores.values())):
             return
         for r in done:
+            self.prescores.pop(r, None)
             for u in self.units.pop(r, []):
                 self.worker.forget(u.unit_id)
             self.start_blob.pop(r, None)
