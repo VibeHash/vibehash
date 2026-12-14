@@ -1175,6 +1175,22 @@ def cmd_models(a):
         sys.exit(1)
 
 
+def cmd_hub_check(a):
+    """Audit a Hugging Face model repo before loading it (hubcheck.py): exit 1 on a failure, or on a warning with
+    --strict, so a script or CI job can gate on it."""
+    from . import hub, hubcheck
+
+    if not a.max_pickle_mb > 0:
+        sys.exit("error: --max-pickle-mb must be more than 0")
+    try:
+        report = hubcheck.check(a.model, max_pickle=int(a.max_pickle_mb * 2**20))
+    except (hub.HubError, hub.IntegrityError, ValueError) as e:
+        sys.exit(f"error: {e}")
+    print(json.dumps(report.to_json(), indent=2) if a.json else report)
+    if report.failed(strict=a.strict):
+        sys.exit(1)
+
+
 def _pick_model() -> str | None:
     """`train` on a terminal with no data file: a numbered menu, today's model first. Returns the --base to describe,
     or None for a small model on a CSV file. It shows what the cache knows and asks no one, so it opens at once even
@@ -2712,6 +2728,16 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--id", default="my-first-job", help="the job's name (default my-first-job)")
     p.add_argument("--gpu", action="store_true", help="a larger float32 model sized for GPUs")
     p.set_defaults(fn=cmd_job_template)
+
+    h = sub.add_parser("hub", help="look at a Hugging Face model before you use it").add_subparsers(dest="hcmd", required=True)
+    p = h.add_parser("check", help="audit a Hugging Face model repo without running anything in it: pickles, remote "
+                     "code, NumPy object arrays, safetensors headers, checksums and pinning")
+    p.add_argument("model", help="org/name, org/name@revision, or the model's huggingface.co address")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.add_argument("--strict", action="store_true", help="exit 1 on warnings too, not only on failures")
+    p.add_argument("--max-pickle-mb", type=float, default=64, metavar="MB",
+                   help="read at most this much of each pickle; the rest is reported as unchecked (default 64)")
+    p.set_defaults(fn=cmd_hub_check)
 
     c = sub.add_parser("chain", help="audit the chain yourself, without trusting the node").add_subparsers(dest="ccmd", required=True)
     p = c.add_parser("verify", help="download every block, re-check it from genesis, and replay every round")

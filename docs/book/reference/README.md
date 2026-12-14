@@ -38,4 +38,5 @@ Every `vibehash` command and flag, written from the command line's own parser by
 - [`vibehash models`](models.md): popular open-weight models to fine-tune (coming), with their size, licence and the GPUs a team would need
 - [`vibehash predict`](predict.md): use a downloaded model on new rows of a CSV file
 - [`vibehash job`](job.md): training jobs: how one is going, follow it live, download its model, its history, or a starter job file
+- [`vibehash hub`](hub.md): look at a Hugging Face model before you use it
 - [`vibehash chain`](chain.md): audit the chain yourself, without trusting the node

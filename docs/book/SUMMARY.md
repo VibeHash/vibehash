@@ -77,5 +77,6 @@
   * [vibehash models](reference/models.md)
   * [vibehash predict](reference/predict.md)
   * [vibehash job](reference/job.md)
+  * [vibehash hub](reference/hub.md)
   * [vibehash chain](reference/chain.md)
 <!-- end of reference -->
