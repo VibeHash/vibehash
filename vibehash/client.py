@@ -841,7 +841,7 @@ class WorkerClient:
             for old in [k for k in self.attempt_of if k < rnd - 100]:
                 del self.attempt_of[old]
             # What it did in each phase, and the dispute moves the node took, were kept for good: a worker that ran for a
-            # month at 38 s rounds held some 340,000 of them, and looked them up on every poll.
+            # month at 38 s rounds held some 340,000 of them in memory.
             for old in [k for k in self.done if k[0] < rnd - 100]:
                 del self.done[old]
             with self._moves_lock:

@@ -236,7 +236,8 @@ class RoundLog:
     trained, committed, revealed, accepted (units),
     accepted_flops, rejected ([{unit, why}] the node refused at the reveal), missed, slashed ([reasons]), caught
     ([reasons] others were slashed for, on this worker's word), checks (verdicts sent), checks_given, check_kinds,
-    found_bad (results this worker rejected), dispute_moves, earned_vibe, paid ({work, verify, propose} in VIBE),
+    found_bad (results this worker rejected), scored_ahead (score tasks answered from a score worked out before the
+    verify phase), dispute_moves, earned_vibe, paid ({work, verify, propose} in VIBE),
     lost_vibe, bounty_vibe, balance_vibe, stake_vibe, reputation (after the round), train_s, upload_s, check_s, note,
     outcome (in words), sealed, block_time, mining (the one job it was set to mine, when it wasn't mining every job)."""
 
