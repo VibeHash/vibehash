@@ -25,6 +25,8 @@ Lazy and false-accusing scorers of a fine-tune report a made-up score. A fine-tu
                    and defends that training in disputes
     elsewhere      honest, on other hardware: its unit's first Adam step goes the other way at one weight (elsewhere
                    below), as two devices' rounding made it go for 45 weights in round 7280 on the public network
+    nudge          trains honestly but moves each segment's adapters NUDGE of the segment's change further, in a
+                   direction of its own: a poisoned update no check without a replay can see, defended honestly
 """
 from __future__ import annotations
 
@@ -37,7 +39,10 @@ from . import shards as sh
 from .crypto import KeyPair, merkle_proof, merkle_root
 from .model import params_hash, train_segment
 from .tasks import Commitment, Reveal, TrainingJob, WorkUnit, commit_digest
-from .verification import replay_openings, required_openings
+from .verification import fast_training, replay_openings, required_openings
+
+
+NUDGE = 0.05  # the "nudge" behaviour's push: 5% of each segment's change to B, five times rule 3's 1%
 
 
 def tamper(where: tuple, op) -> float | None:
@@ -63,13 +68,14 @@ def elsewhere(job: TrainingJob, unit: WorkUnit, start: np.ndarray, backend=None)
     spec, c = job.spec, job.checkpoint_every
     b, m, _ = spec.parts
     b1, _, eps = OPTIMIZERS[spec.optimizer]
-    one = spec.round(train_segment(spec, job.data, start, unit.seed, 0, 1, job.lr, job.batch_size, backend))
+    fast = fast_training(job)
+    one = spec.round(train_segment(spec, job.data, start, unit.seed, 0, 1, job.lr, job.batch_size, backend, fast=fast))
     g = np.abs(one[m]) / (1 - b1)
     i = b.start + int(np.argmin(np.where(g >= 100 * eps, g, np.inf)))
     one[i] = 2 * start[i] - one[i]
     if c == 1:
         return one
-    return train_segment(spec, job.data, one, unit.seed, 1, c - 1, job.lr, job.batch_size, backend)
+    return train_segment(spec, job.data, one, unit.seed, 1, c - 1, job.lr, job.batch_size, backend, fast=fast)
 
 
 @dataclass(frozen=True)
@@ -144,9 +150,16 @@ class Worker:
                 pass  # passes any check that only asks "within tolerance?" once updates are smaller than it
             elif self.behavior == "elsewhere" and seg == 0 and job.finetune:
                 theta = elsewhere(job, unit, theta, self.backend)
+            elif self.behavior == "nudge" and job.finetune:
+                after = train_segment(job.spec, job.data, theta, unit.seed, seg * c, c, job.lr, job.batch_size,
+                                      self.backend, fast=fast_training(job))
+                b = job.spec.parts[0]
+                push = rng.normal(0, 1, b.stop - b.start)
+                after[b] += push * NUDGE * np.linalg.norm(after[b] - theta[b]) / np.linalg.norm(push)
+                theta = after
             else:
                 theta = train_segment(job.spec, job.data, theta, unit.seed, seg * c, c, job.lr, job.batch_size, self.backend,
-                                      tamper=tamper if self.behavior == "tamper" else None)
+                                      tamper=tamper if self.behavior == "tamper" else None, fast=fast_training(job))
                 if self.fp_noise:
                     theta = theta * (1 + rng.normal(0, self.fp_noise, theta.shape))
             theta = job.spec.round(theta)

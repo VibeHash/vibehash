@@ -88,7 +88,12 @@ STARTER_ESCROW = 1
 #      (tasks.RetiredJob); the two the public network posted, and their rounds, still apply in the blocks they're in.
 #      Also from 5 (DECISION_VERSION): any chain takes a decision model's fine-tune (decision.py), now that the referee
 #      checks its ops (referee.DECISION). Before, only a chain whose genesis said so (DECISION_GATE) could hold one.
-VERSION = 5
+#   6: a fine-tune round is checked by rule 4 (verification.FINETUNE_CHECK): workers train and checkers replay with the
+#      fast trainer (finetune.train_segment_fast), each of a claim's checkers replays one of its challenged segments,
+#      and a dispute's defender anchors the disputed segment at the op-by-op program's result (dispute.play). The
+#      ledger's own rules are version 4's. A node from before would refuse a rule-4 round and couldn't referee its
+#      anchored games; now it refuses the block, and its workers are told to upgrade (client.too_old).
+VERSION = 6
 RETIRED_VERSION = 5
 DECISION_VERSION = 5
 FINETUNE_VERSION = 3

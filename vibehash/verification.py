@@ -87,7 +87,8 @@ def reproduces(claim: np.ndarray, expected: np.ndarray, start: np.ndarray, toler
 
 
 def _reproduces(claim: np.ndarray, expected: np.ndarray, start: np.ndarray, tolerance: float, spec,
-                change: float = UPDATE_TOLERANCE) -> bool:
+                change: float = UPDATE_TOLERANCE, slack: float = 1.0) -> bool:
+    tolerance, change = slack * tolerance, slack * change
     if relative_distance(claim, expected) > tolerance:
         return False
     err = np.linalg.norm(claim - expected)
@@ -101,7 +102,21 @@ def _reproduces(claim: np.ndarray, expected: np.ndarray, start: np.ndarray, tole
 #   2: adam_reproduces() and replicas_agree(). Honest workers on two GPU generations failed it on the moments (below).
 #   3: rule 2 with B deciding: the moments held only to MOMENT_BOUND, and a replica that challenged its twin and
 #      withdrew is blameless (coordinator._settle_finetune), as one that conceded at once was.
-FINETUNE_CHECK = 3
+#   4: rule 3's comparisons, for work trained and replayed by the fast trainer (finetune.train_segment_fast, FAST
+#      below): a checker replays one segment of a claim, not three, and rejects only past CHECK_SLACK times rule 3's
+#      bounds; in a dispute the defender anchors the disputed segment at the op-by-op program's result, which the node
+#      holds the claim to by rule 3 itself (dispute.play), and the game goes on from there as before.
+FINETUNE_CHECK = 4
+FINETUNE_FAST = 4  # the first rule whose work the fast trainer does
+# Rule 4's numbers, measured on the cost-1 job (Qwen3-0.6B, rank 16, batch 8, lr 5e-4, 4-step segments) on an RTX 4070
+# SUPER (DESIGN.md §8, reports/Fine-tune overhead to 7x.md). The fast trainer against the op-by-op program, from built-up
+# moments: B 2e-5 of the segment's change apart, m and v 4e-5; from zero moments B 9e-4, all of it within rule 3 at
+# 0.04 (zero) and 0.11 (built up) of its limits. The same trainer with a step's chats added in another order (as
+# another card's kernels would): 0.015 and 0.09 of them. A unit trained on other data was 57% to 79% of the change
+# away, half its steps 44% to 47%, half its chats 44% to 60%, a doubled learning rate 95%, the start weights
+# resubmitted 100%. bfloat16 was measured too and refused: it lands 4% to 12% from the program, so a bound
+# loose enough for it would pass a poisoned update of a tenth of a segment's change.
+CHECK_SLACK = 2.0
 # Rule 2's numbers, measured on round 7280's unit (Qwen3-0.6B, rank 16, 64 tokens, batch 8, lr 5e-4) trained on an RTX
 # 4070 SUPER and replayed on the CPU, against the same unit trained with TF32 on (a cheaper, less precise worker):
 #   - A gradient's cross-device noise depends on the data: about 7e-6 of its size on most batches, 1.3e-4 on the one
@@ -132,24 +147,26 @@ MOMENT_CHANGE = 0.1  # m and v: of their change, so moments left where they star
 
 
 def adam_reproduces(claim: np.ndarray, expected: np.ndarray, start: np.ndarray, tolerance: float, spec, lr: float,
-                    steps: int, rule: int = FINETUNE_CHECK) -> bool:
+                    steps: int, rule: int = FINETUNE_CHECK, slack: float = 1.0) -> bool:
     """Rule 2 or 3 (FINETUNE_CHECK) for a fine-tune's segment of `steps` Adam steps from `start`, which a replay says
     ends at `expected`. m and v: by rule 2, within MOMENT_TOLERANCE of their size and 1% of their change; by rule 3,
     within MOMENT_BOUND of their size and MOMENT_CHANGE of their change. B, by both: from built-up moments, as rule 1
     has it (the job's tolerance of its size, 1% of its change); from zero moments (a unit's first segment), its
     FLIP_SHARE furthest weights are set aside, each still no further than two runs of Adam can put it, and the rest
     within FRESH_TOLERANCE of the segment's change. A worker that skipped training (the freezer), trained on other
-    batches (a canary) or in TF32 still fails: measured above."""
+    batches (a canary) or in TF32 still fails: measured above. `slack` widens every bound by that factor: a rule-4
+    checker's (CHECK_SLACK), so that what it rejects the referee, holding the claim to the program's result at the
+    plain bounds, rejects too."""
     b, m, v = spec.parts
     if rule >= 3:
         moments, change = max(tolerance, MOMENT_BOUND), MOMENT_CHANGE
     else:
         moments, change = max(tolerance, MOMENT_TOLERANCE), UPDATE_TOLERANCE
-    if not all(_reproduces(claim[p], expected[p], start[p], moments, spec, change) for p in (m, v)):
+    if not all(_reproduces(claim[p], expected[p], start[p], moments, spec, change, slack) for p in (m, v)):
         return False
     if np.any(start[m]) or np.any(start[v]):  # Adam's steps from moments built up are smooth: nothing flips
-        return _reproduces(claim[b], expected[b], start[b], tolerance, spec)
-    return _flips_aside(claim[b], expected[b], start[b], FRESH_TOLERANCE, spec, lr, steps)
+        return _reproduces(claim[b], expected[b], start[b], tolerance, spec, slack=slack)
+    return _flips_aside(claim[b], expected[b], start[b], slack * FRESH_TOLERANCE, spec, lr, steps)
 
 
 def replicas_agree(claim: np.ndarray, expected: np.ndarray, start: np.ndarray, spec, lr: float, steps: int) -> bool:
@@ -176,11 +193,30 @@ def _flips_aside(claim: np.ndarray, expected: np.ndarray, start: np.ndarray, fra
 
 
 def replay_segment(job: TrainingJob, unit: WorkUnit, seg: int, before: np.ndarray, after: np.ndarray, backend=None) -> bool:
+    """A checker's replay of one segment. A fine-tune's by the newest rule: from rule 4 (FINETUNE_FAST) it trains with
+    finetune.train_segment_fast and rejects only past CHECK_SLACK times rule 3's bounds."""
     c = job.checkpoint_every
-    expected = train_segment(job.spec, job.data, before, unit.seed, seg * c, c, job.lr, job.batch_size, backend)
+    fast = fast_training(job)
+    expected = train_segment(job.spec, job.data, before, unit.seed, seg * c, c, job.lr, job.batch_size, backend,
+                             fast=fast)
     if job.finetune:
-        return adam_reproduces(after, expected, before, job.tolerance, job.spec, job.lr, c)
+        return adam_reproduces(after, expected, before, job.tolerance, job.spec, job.lr, c,
+                               slack=CHECK_SLACK if fast else 1.0)
     return reproduces(after, expected, before, job.tolerance, job.spec)
+
+
+def fast_training(job: TrainingJob, rule: int = FINETUNE_CHECK) -> bool:
+    """Whether a job's units are trained and replayed by the fast trainer (finetune.train_segment_fast): a LoRA
+    fine-tune's from rule 4. A decision model's (decision.py) keeps its own program."""
+    return job.finetune and getattr(job.spec, "kind", None) == "lora" and rule >= FINETUNE_FAST
+
+
+def anchor_holds(job: TrainingJob, before: np.ndarray, claim: np.ndarray, reference: np.ndarray) -> bool:
+    """Rule 4, in a dispute over a segment: whether a claimed checkpoint is close enough to the op-by-op program's
+    result from the same start (the reference its defender anchored the segment at, dispute.play) to stand or fall by
+    that result's own trace. Rule 3's comparison (adam_reproduces) at its plain bounds, half what a checker allows, so
+    a claim an honest checker rejected can't be anchored."""
+    return adam_reproduces(claim, reference, before, job.tolerance, job.spec, job.lr, job.checkpoint_every)
 
 
 # How far a canary (coordinator.py) moves one segment's update away from what the training did: 15-25%, so 15 to 25
@@ -291,9 +327,10 @@ def replay_openings(job: TrainingJob, unit: WorkUnit, openings: dict, segments: 
 def full_replay(job: TrainingJob, unit: WorkUnit, start: np.ndarray, backend=None) -> np.ndarray:
     """Arbitration: recompute the entire unit, checkpoint by checkpoint as a worker does.
     Expensive, only used on disputes."""
-    theta, c = start, job.checkpoint_every
+    theta, c, fast = start, job.checkpoint_every, fast_training(job)
     for seg in range(job.n_segments):
-        theta = job.spec.round(train_segment(job.spec, job.data, theta, unit.seed, seg * c, c, job.lr, job.batch_size, backend))
+        theta = job.spec.round(train_segment(job.spec, job.data, theta, unit.seed, seg * c, c, job.lr, job.batch_size,
+                                             backend, fast=fast))
     return theta
 
 

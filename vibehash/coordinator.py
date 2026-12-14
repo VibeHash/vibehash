@@ -59,6 +59,8 @@ from .storage import NotSaved
 from .tasks import Commitment, InvalidJob, RetiredJob, Reveal, TrainingJob, Verdict, WorkUnit, commit_digest
 from .verification import (
     FINETUNE_CHECK,
+    FINETUNE_FAST,
+    anchor_holds,
     challenge_segments,
     check_commitment_signature,
     check_openings,
@@ -1152,15 +1154,19 @@ class Coordinator:
         for (each claim's checkers by the claim), and claims are taken in sorted order, so the order a leader recorded
         the reveals in steers nothing."""
         r, q = self.r, self.config.challenge_segments
+        shared = r.record["rules"].get("finetune_check", 1) >= FINETUNE_FAST
         tasks, checkers = [], defaultdict(set)
         for uid, addr in sorted(r.reveals):
             rv = r.reveals[(uid, addr)]
             segs = challenge_segments(r.beacon, uid, addr, job.n_segments, q)
-            openings = {i: rv.openings[i] for s in segs for i in (s, s + 1)}
             mine = Draw(b"check", r.beacon, r.secret, uid.encode(), addr.encode())
-            for verifier in _pick(mine, pool(set(r.holders[uid])), CHECKERS):
+            for n, verifier in enumerate(_pick(mine, pool(set(r.holders[uid])), CHECKERS)):
+                # From rule 4 (verification.FINETUNE_FAST) the checkers share the challenged segments, one each, rather
+                # than each replaying all of them: a second checker covers another segment instead of the same ones.
+                theirs = [segs[n % len(segs)]] if shared else segs
+                openings = {i: rv.openings[i] for s in theirs for i in (s, s + 1)}
                 checkers[uid].add(verifier)
-                tasks.append(VerifyTask(task_id(uid, addr, verifier), verifier, r.units[uid], addr, segs, openings))
+                tasks.append(VerifyTask(task_id(uid, addr, verifier), verifier, r.units[uid], addr, theirs, openings))
         tasks += self._finetune_canaries(job, Draw(b"canaries", r.beacon, r.secret), pool, checkers,
                                          self.config.canaries_per_round, "check")
         if r.reveals:  # (a round that trained nothing has nothing to score, and nobody to pay for scoring it)
@@ -1197,6 +1203,8 @@ class Coordinator:
             tag = (kind + str(len(planted))).encode()
             fake = KeyPair.generate(h256(b"canary", r.secret, tag)).address
             segs = challenge_segments(r.beacon, donor_uid, donor, job.n_segments, q)
+            if r.record["rules"].get("finetune_check", 1) >= FINETUNE_FAST:
+                segs = segs[:1]  # one segment, as a real task has from rule 4
             rv = r.reveals[(donor_uid, donor)]
             openings = {} if self.replaying else {i: rv.openings[i] for s in segs for i in (s, s + 1)}
             verifier = candidates[draw.below(len(candidates))]
@@ -1416,7 +1424,8 @@ class Coordinator:
             r.record["checks"]["game"][gid] = [a, b]
         else:
             a, b = self._claim("game", gid, ends)
-        g = dg.Game(gid, uid, defender, challenger, why, list(root), a, b, seed=r.units[uid].seed)
+        g = dg.Game(gid, uid, defender, challenger, why, list(root), a, b, seed=r.units[uid].seed,
+                    rule=r.record["rules"].get("finetune_check", 1))
         if root == ["unit"] and not self.replaying:
             g.ready = self._checkpoint_states(job, r.reveals[key])
         r.games[gid] = g.start(self._program(job, uid))
@@ -1519,6 +1528,37 @@ class Coordinator:
                 if self.trace_blobs.tensor_root(blob, rows, cols) != troot:
                     raise dg.MoveRefused(f"state {root[:12]}…: {name} isn't uploaded, or doesn't hash as its manifest says")
 
+    def _anchor(self, job: TrainingJob, g, root: str) -> bool:
+        """Rule 4: whether the claim a game's range ends at holds against the program's result its defender anchored
+        the range at (dispute.play, verification.anchor_holds). Needs the three states' numbers, so like every check
+        on weights it's written to the record and read back on replay."""
+        def compute() -> bool:
+            before, claim, reference = (self._state_theta(job, x) for x in (g.a, g.b, root))
+            return bool(anchor_holds(job, before, claim, reference))
+        self.r.record["checks"].setdefault("anchor", {})
+        return self._claim("anchor", g.gid, compute)
+
+    def _state_theta(self, job: TrainingJob, root: str) -> np.ndarray:
+        """A dispute's state at a segment boundary as a checkpoint vector [B | m | v], from the blobs its manifest
+        names: the node's own (live), or the leader's (a replay). ValueError when they can't be had."""
+        from . import merkle
+        from .program import join_theta
+
+        get = self._replay_bytes if self.replaying else self._get_trace
+        m = get(root)
+        if m is None:
+            raise ValueError(f"state {root[:12]} isn't here")
+        arrays = {}
+        try:
+            for name, (_, blob, rows, cols) in merkle.parse_manifest(m).items():
+                raw = get(blob)
+                if raw is None or len(raw) != 4 * rows * cols:
+                    raise ValueError(f"state {root[:12]}: {name} isn't here")
+                arrays[name] = np.frombuffer(raw, "<f4").reshape(rows, cols)
+            return join_theta(job.spec, arrays)
+        except (KeyError, merkle.MerkleError) as e:
+            raise ValueError(f"state {root[:12]} isn't a checkpoint: {e}") from None
+
     def _weight_source(self, job: TrainingJob):
         if self.weight_source is not None:
             return self.weight_source(job)
@@ -1567,7 +1607,8 @@ class Coordinator:
                 return g.view()
         try:
             dg.play(g, self._program(job, g.unit), addr, move, evidence=evidence, outside=outside,
-                    check_states=None if self.replaying else self._check_states)
+                    check_states=None if self.replaying else self._check_states,
+                    anchor=lambda game, root: self._anchor(job, game, root))
         except dg.MoveRefused as e:
             raise ProtocolError(str(e)) from None
         g.moves.append(envelope if envelope is not None else {"from": addr, **body})

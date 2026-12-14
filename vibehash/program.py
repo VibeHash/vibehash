@@ -366,7 +366,8 @@ def dispute_size(spec, batch_size: int, segments: int, per_segment: int) -> tupl
     Moves: for each level from the unit down to an op, a split and a pick for every 64-fold narrowing of its atoms (one
     at least, to descend into it), then the evidence. Bytes: what the states at a split's boundaries hold that the
     state before it didn't (the tensors written in a child that are still there at its end): above a sequence, the
-    adapters' B, m and v (between steps and segments) or G (between a step's sequences); below, activations."""
+    adapters' B, m and v (between steps and segments, and a segment's anchor) or G (between a step's sequences);
+    below, activations."""
     if getattr(spec, "kind", None) == "decision":  # a decision model's program (decision_program.py)
         from .decision_program import dispute_size as decision_size
         return decision_size(spec, batch_size, segments, per_segment)
@@ -410,6 +411,7 @@ def tree_size(p: Program, micros: list, spec, batch_size: int, segments: int, pe
                  + max(*(below(m) for m in micros), below(adam))) + 1
     g = 4 * spec.n_adapter
     nodes = [m for m in micros] + [a.atoms for m in micros for a in m if isinstance(a, Node)] + [adam]
-    most = max([(min(K, segments) - 1) * 3 * g, (min(K, per_segment) - 1) * 3 * g, (min(K, batch_size + 1) - 1) * g]
+    # (A segment's split names one state more when its defender anchors it: dispute.play, rule 4.)
+    most = max([(min(K, segments) - 1) * 3 * g, min(K, per_segment) * 3 * g, (min(K, batch_size + 1) - 1) * g]
                + [split(n) for n in nodes])
     return moves, most

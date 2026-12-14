@@ -1454,7 +1454,10 @@ class NodeFreeRoundTests(unittest.TestCase):
         self.assertTrue(twins, "a tampering worker's unit was replicated")
         by_defender = {g.defender: g for g in twins}
         self.assertEqual(by_defender[cheat].outcome, "challenger", by_defender[cheat].detail)
-        self.assertIn("attn_dv", by_defender[cheat].detail)
+        # By rule 4 (verification.FINETUNE_FAST) its honest re-run of the segment it was caught in is its anchor, and
+        # its tampered claim is too far from that to stand: it loses there, before any op.
+        self.assertTrue(any(w in by_defender[cheat].detail for w in ("attn_dv", "isn't within rule 4")),
+                        by_defender[cheat].detail)
         honest = [g for g in twins if g.defender != cheat]
         self.assertTrue(honest and all(g.outcome == "conceded" for g in honest))
         res = self.results(rep)
@@ -1694,6 +1697,8 @@ class NodeFreeRoundTests(unittest.TestCase):
         with open(d / "round.pkl", "wb") as f:
             evidence = {m["body"]["move"]["evidence"]: self.proto.coord._get_trace(m["body"]["move"]["evidence"])
                         for e in rep.record["games"] for m in e["moves"] if "evidence" in m["body"]["move"]}
+            # Rule 4's anchors are rechecked from the states the parties put on the leader: the leader's blobs.
+            evidence |= self.proto.coord.trace_blobs.data
             pickle.dump({"before": self.before, "block": rep.block, "record": rep.record, "arrays": arrays,
                          "path": str(self.path), "sha": self.sha, "evidence": evidence}, f)
         script = BLOCK_TORCH + """
