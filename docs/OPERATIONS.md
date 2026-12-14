@@ -33,8 +33,13 @@ private login. When an owner changes, hand the role over and rotate the secrets 
 ## Deploy a node
 
 On a fresh Ubuntu 24.04 server, run `deploy/setup-node.sh` (its header lists the flags: `--domain`,
-`--chain-id`, `--name`, `--stake`, `--follow`, `--enable-tor`). Running it again upgrades the node and
-keeps its wallet and chain. Then lock down SSH as `README.md` "Lock down the server" says.
+`--chain-id`, `--name`, `--stake`, `--follow`, `--enable-tor`, `--model-access`). Running it again upgrades the
+node and keeps its wallet and chain. Then lock down SSH as `README.md` "Lock down the server" says.
+
+`--model-access owner` lets only a job's owner and the validators download its finished weights from the node.
+The choice stays in `NODE_MODEL_ACCESS` in `/etc/vibehash/env`, so a later run without the flag keeps it. It is
+each node's own policy, so the weights stay closed only where every node of the network runs owner. Workers
+still receive the training data and the checkpoints, so it doesn't make a job's data private.
 
 The node's files are in `/var/lib/vibehash`; its settings and secrets are in `/etc/vibehash/env`.
 Read the log with `journalctl -u vibehash-node -f`.

@@ -601,6 +601,19 @@ class HaltExitTests(unittest.TestCase):
             self.assertEqual(out.returncode, 1, extra)
             self.assertIn(says, out.stdout + out.stderr, extra)
 
+    @unittest.skipUnless(shutil.which("bash"), "needs bash")
+    def test_model_access_takes_only_public_or_owner(self):
+        script = str(ROOT / "deploy" / "setup-node.sh")
+        out = subprocess.run(["bash", script, "--domain", "node2.example.org", "--model-access", "friends"],
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("public or owner", out.stdout + out.stderr)
+
+    def test_the_service_passes_the_kept_model_access_to_the_node(self):
+        unit = (ROOT / "deploy" / "setup-node.sh").read_text(encoding="utf-8")
+        self.assertIn("--model-access $MODEL_ACCESS", unit)
+        self.assertIn("NODE_MODEL_ACCESS", unit)
+
     def test_the_service_never_restarts_a_halted_node(self):
         unit = (ROOT / "deploy" / "setup-node.sh").read_text(encoding="utf-8")
         from vibehash.node import HALT_EXIT
