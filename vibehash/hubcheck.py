@@ -29,7 +29,7 @@ import zipfile
 from dataclasses import asdict, dataclass, field
 
 from . import hub as hubmod
-from .hub import AccessError, FileInfo, Hub, HubError, IntegrityError
+from .hub import FileInfo, Hub, HubError, IntegrityError
 
 FAIL, WARN, INFO = "fail", "warn", "info"
 MAX_PICKLE = 64 * 2**20  # bytes of one pickle read: past this, the rest is reported as unchecked
@@ -48,6 +48,9 @@ _COMMIT = re.compile(r"^[0-9a-f]{40}$")
 _SUM_LINE = re.compile(r"([0-9a-fA-F]{64})(?:[ \t]+\*?|[ \t]*\*)(.+)")
 _BSD_LINE = re.compile(r"SHA256 \((.+)\) = ([0-9a-fA-F]{64})")
 _HEX_ONLY = re.compile(r"[0-9a-fA-F]{64}")
+# A plain .npy dtype as numpy writes it (dtype.str): byte order, kind, size, and a datetime unit. numpy reads any
+# dtype string in a header, "object" and "2O" among them, so a string outside this shape is not passed.
+_PLAIN_DESCR = re.compile(r"[<>|=]?(?:[biufcSUV][0-9]+|[mM]8(?:\[[0-9]*[A-Za-z]+\])?)")
 
 # Imports a plain PyTorch checkpoint needs: tensor-rebuilding functions, storage types, dtypes and plain containers.
 # The list is modelled on torch's weights-only unpickler (torch/_weights_only_unpickler.py) but is narrower, and isn't
@@ -299,7 +302,7 @@ def _has_object(descr) -> bool:
     """Whether a .npy dtype description holds Python objects anywhere, including inside a structured dtype. Anything
     not in the shapes numpy writes counts as yes: what can't be read isn't passed."""
     if isinstance(descr, str):
-        return descr.lstrip("<>|=").startswith("O")
+        return not _PLAIN_DESCR.fullmatch(descr)
     if isinstance(descr, list):
         return any(not isinstance(t, (list, tuple)) or len(t) < 2 or _has_object(t[1]) for t in descr)
     return True
@@ -325,8 +328,8 @@ def npy_findings(path: str, head: bytes) -> list[Finding]:
     if not isinstance(header, dict) or "descr" not in header:
         return [_skipped(path, "its header has no dtype; not checked")]
     if _has_object(header["descr"]):
-        return [Finding(FAIL, path, "holds Python objects (dtype O): np.load(allow_pickle=True) unpickles them, which "
-                                    "can run code")]
+        return [Finding(FAIL, path, f"its dtype {repr(header['descr'])[:60]} holds Python objects or isn't in a form numpy "
+                                    "writes: np.load(allow_pickle=True) unpickles object arrays, which can run code")]
     return []
 
 

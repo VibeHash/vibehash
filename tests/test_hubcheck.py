@@ -52,6 +52,13 @@ def torch_zip(extra: dict | None = None, data: bytes | None = None) -> bytes:
     return buf.getvalue()
 
 
+def npy_with_descr(descr: str) -> bytes:
+    """A .npy header naming `descr` as written, which np.save would never write but np.load reads."""
+    header = repr({"descr": descr, "fortran_order": False, "shape": (1,)}).encode()
+    header += b" " * (63 - (10 + len(header)) % 64) + b"\n"
+    return b"\x93NUMPY\x01\x00" + struct.pack("<H", len(header)) + header
+
+
 def npy(arr) -> bytes:
     buf = io.BytesIO()
     np.save(buf, arr, allow_pickle=True)
@@ -228,6 +235,15 @@ class PickleTests(CheckTestCase):
         self.assertTrue(about(report, "bad.npz:b.npy", FAIL), report.findings)
         for path in ("ok.npy", "ok.npz", "ok.npz:a.npy", "fields.npy", "bad.npz:a.npy"):
             self.assertEqual(about(report, path, FAIL), [], path)
+
+    def test_object_dtypes_in_any_spelling_numpy_reads(self):
+        # np.load passes the header's descr to np.dtype, which reads "object", "2O" and "(2,)O" as object arrays.
+        for descr in ("object", "2O", "(2,)O", "|O", "float32"):
+            header = hubcheck.npy_findings("a.npy", npy_with_descr(descr))
+            self.assertTrue([f for f in header if f.level == FAIL or f.unchecked], descr)
+        for arr in (np.zeros(2, np.float16), np.zeros(2, "<M8[ns]"), np.zeros(2, "m8[10ms]"), np.zeros(2, "S4"),
+                    np.zeros(2, "U3"), np.zeros(2, bool), np.zeros(2, np.complex64), np.zeros(2, "V8")):
+            self.assertEqual(hubcheck.npy_findings("a.npy", npy(arr)), [], arr.dtype)
 
     def test_numpy_files_are_read_by_content_as_np_load_does(self):
         hidden = io.BytesIO()
