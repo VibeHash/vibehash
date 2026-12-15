@@ -2,7 +2,8 @@
 
 Workers train and checkers replay with the fast trainer (finetune.train_segment_fast: a step's chats together, with
 autograd, in float32), which lands within rounding of the op-by-op program but not on its bits. Each of a claim's two
-checkers replays one of its challenged segments, and rejects only past verification.CHECK_SLACK times rule 3's bounds.
+checkers replays its challenged segments, as before, and rejects only past verification.CHECK_SLACK times rule 3's
+bounds.
 In a dispute the defender anchors the disputed segment at the program's own result, the node holds the claim to that by
 rule 3, and the game goes on over the program's trace as before (dispute.play).
 """
@@ -112,8 +113,9 @@ class Rule4RoundTests(unittest.TestCase):
         replays = tf.NodeFreeRoundTests.replays
         results = tf.NodeFreeRoundTests.results
 
-    def test_checkers_share_a_claims_segments_and_honest_work_is_accepted(self):
-        """Each claim's two checkers replay one challenged segment each, not the same ones; every honest claim is accepted with no dispute, and the round replays."""
+    def test_checkers_replay_every_challenged_segment_and_honest_work_is_accepted(self):
+        """Each claim's two checkers replay all of its challenged segments, so none of them goes unseen; every honest
+        claim is accepted with no dispute, and the round replays."""
         from vibehash.tasks import Verdict
 
         self.network([("honest", "honest")] * 5, lr=LR, canaries_per_round=1)
@@ -124,11 +126,12 @@ class Rule4RoundTests(unittest.TestCase):
         by_claim = {}
         for t in self.tasks.values():
             if t.kind == "check":
-                self.assertEqual(len(t.segments), 1)
-                self.assertEqual(sorted(t.openings), [t.segments[0], t.segments[0] + 1])
+                self.assertEqual(sorted(t.openings), sorted({i for s in t.segments for i in (s, s + 1)}))
                 if not t.canary:
-                    by_claim.setdefault((t.unit.unit_id, t.submitter), []).append(t.segments[0])
-        self.assertTrue(by_claim and all(len(v) == 2 and v[0] != v[1] for v in by_claim.values()), by_claim)
+                    by_claim.setdefault((t.unit.unit_id, t.submitter), []).append(tuple(t.segments))
+        self.assertTrue(by_claim and all(len(v) == 2 and v[0] == v[1] for v in by_claim.values()), by_claim)
+        want = min(self.proto.coord.config.challenge_segments, self.job.n_segments)
+        self.assertTrue(all(len(v[0]) == want for v in by_claim.values()), by_claim)
         self.replays([rep])
 
     def test_a_false_accuser_loses_to_an_anchored_defence(self):

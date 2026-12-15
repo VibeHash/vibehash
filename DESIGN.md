@@ -686,12 +686,11 @@ Checkpoints are three times B's size (27.5 MB for Qwen3-0.6B at rank 16).
   moments built up, so every cheat above is at least 5 times outside it, and honest work at most a ninth of it.
   m and v stayed under 1e-4 of their change in every honest run, against rule 3's 10%. bfloat16 was measured too and
   refused: it lands 4% to 12% of a segment's change from the program and from itself in another order, so a bound
-  loose enough for it would pass a poisoned update of a tenth of each segment. Three things change with the trainer:
-  - **A checker replays one segment.** A claim's challenged segments are shared out among its `CHECKERS` = 2 checkers,
-    one each (`Coordinator._finetune_tasks`), so two checkers cover two segments for the cost of what one segment
-    cost each before, rather than both replaying the same three. Canaries carry one segment, like a real task. A
-    single faked segment of four is now seen with probability 1/2 per claim rather than 3/4, and a claim faked in
-    more than two is always seen; replicas and canaries are as before.
+  loose enough for it would pass a poisoned update of a tenth of each segment. Two things change with the trainer:
+  - **What a checker replays doesn't change.** Each of a claim's `CHECKERS` = 2 checkers still replays all of its
+    challenged segments, with the fast trainer. Sharing them out one each was tried and dropped: handed out in
+    order, a unit's last segment was never replayed, and a worker faking the second half of its unit was seen half
+    the time rather than always (`ProtocolTests.test_rounds_train_pay_catch_cheats_and_replay`).
   - **A checker rejects only past `CHECK_SLACK` = 2 times rule 3's bounds** (`verification.replay_segment`), so what an
     honest checker rejects, the referee rejects too (next).
   - **A dispute's defender anchors the disputed segment** (`dispute.play`). The fast trainer's checkpoint isn't any op's
@@ -759,7 +758,7 @@ node then recomputes that op with NumPy on its CPU: no PyTorch, no GPU, a few MB
 Each step:
 
 1. **Two checkers a claim.** Each revealed claim's challenged segments go to `CHECKERS` = 2 staked workers able to run
-   the job, never its unit's holders (from rule 4, one segment each: "Rule 4" above). One that doesn't answer leaves the other's verdict. A checker that approved a
+   the job, never its unit's holders. One that doesn't answer leaves the other's verdict. A checker that approved a
    canary this round (step 7) is lazy, and **none of its verdicts count**.
    - **Accepted:** a counted checker approved the claim and it lost no dispute, or it won every dispute over it.
    - **Unchecked:** no counted checker answered and nobody disputed it. It's unpaid, left out of the model, and nobody

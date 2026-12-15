@@ -59,7 +59,6 @@ from .storage import NotSaved
 from .tasks import Commitment, InvalidJob, RetiredJob, Reveal, TrainingJob, Verdict, WorkUnit, commit_digest
 from .verification import (
     FINETUNE_CHECK,
-    FINETUNE_FAST,
     anchor_holds,
     challenge_segments,
     check_commitment_signature,
@@ -1154,19 +1153,15 @@ class Coordinator:
         for (each claim's checkers by the claim), and claims are taken in sorted order, so the order a leader recorded
         the reveals in steers nothing."""
         r, q = self.r, self.config.challenge_segments
-        shared = r.record["rules"].get("finetune_check", 1) >= FINETUNE_FAST
         tasks, checkers = [], defaultdict(set)
         for uid, addr in sorted(r.reveals):
             rv = r.reveals[(uid, addr)]
             segs = challenge_segments(r.beacon, uid, addr, job.n_segments, q)
+            openings = {i: rv.openings[i] for s in segs for i in (s, s + 1)}
             mine = Draw(b"check", r.beacon, r.secret, uid.encode(), addr.encode())
-            for n, verifier in enumerate(_pick(mine, pool(set(r.holders[uid])), CHECKERS)):
-                # From rule 4 (verification.FINETUNE_FAST) the checkers share the challenged segments, one each, rather
-                # than each replaying all of them: a second checker covers another segment instead of the same ones.
-                theirs = [segs[n % len(segs)]] if shared else segs
-                openings = {i: rv.openings[i] for s in theirs for i in (s, s + 1)}
+            for verifier in _pick(mine, pool(set(r.holders[uid])), CHECKERS):
                 checkers[uid].add(verifier)
-                tasks.append(VerifyTask(task_id(uid, addr, verifier), verifier, r.units[uid], addr, theirs, openings))
+                tasks.append(VerifyTask(task_id(uid, addr, verifier), verifier, r.units[uid], addr, segs, openings))
         tasks += self._finetune_canaries(job, Draw(b"canaries", r.beacon, r.secret), pool, checkers,
                                          self.config.canaries_per_round, "check")
         if r.reveals:  # (a round that trained nothing has nothing to score, and nobody to pay for scoring it)
@@ -1203,8 +1198,6 @@ class Coordinator:
             tag = (kind + str(len(planted))).encode()
             fake = KeyPair.generate(h256(b"canary", r.secret, tag)).address
             segs = challenge_segments(r.beacon, donor_uid, donor, job.n_segments, q)
-            if r.record["rules"].get("finetune_check", 1) >= FINETUNE_FAST:
-                segs = segs[:1]  # one segment, as a real task has from rule 4
             rv = r.reveals[(donor_uid, donor)]
             openings = {} if self.replaying else {i: rv.openings[i] for s in segs for i in (s, s + 1)}
             verifier = candidates[draw.below(len(candidates))]

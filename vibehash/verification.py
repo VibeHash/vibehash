@@ -103,9 +103,9 @@ def _reproduces(claim: np.ndarray, expected: np.ndarray, start: np.ndarray, tole
 #   3: rule 2 with B deciding: the moments held only to MOMENT_BOUND, and a replica that challenged its twin and
 #      withdrew is blameless (coordinator._settle_finetune), as one that conceded at once was.
 #   4: rule 3's comparisons, for work trained and replayed by the fast trainer (finetune.train_segment_fast, FAST
-#      below): a checker replays one segment of a claim, not three, and rejects only past CHECK_SLACK times rule 3's
-#      bounds; in a dispute the defender anchors the disputed segment at the op-by-op program's result, which the node
-#      holds the claim to by rule 3 itself (dispute.play), and the game goes on from there as before.
+#      below): a checker replays a claim's challenged segments with it and rejects only past CHECK_SLACK times rule
+#      3's bounds; in a dispute the defender anchors the disputed segment at the op-by-op program's result, which the
+#      node holds the claim to by rule 3 itself (dispute.play), and the game goes on from there as before.
 FINETUNE_CHECK = 4
 FINETUNE_FAST = 4  # the first rule whose work the fast trainer does
 # Rule 4's numbers, measured on the cost-1 job (Qwen3-0.6B, rank 16, batch 8, lr 5e-4, 4-step segments) on an RTX 4070
