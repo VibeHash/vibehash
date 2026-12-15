@@ -13,6 +13,13 @@ op's output (merkle.LEAF numbers):
   3. evidence: for that op, the defender shows both states' manifests and, with Merkle proofs, the numbers of its
      inputs the tile needs and the tile itself. The node checks the op changed exactly its output (and dropped what
      it should), then referee.judge recomputes the tile. Inside the bounds, the defender wins; outside, it loses.
+From rule 4 (verification.FINETUNE_FAST) workers train with a fast trainer whose results are within rounding of the
+program's but not its bits, so a segment's end checkpoint isn't any op's output. The defender's first split of a whole
+segment (the root of a rejected segment's game, or the segment a replica's challenger picked) may then end at another
+state than the checkpoint: the program's own result from the segment's start, its anchor. The node holds the claim to
+it by rule 3's comparison (verification.anchor_holds); a claim that isn't within it loses at once, and otherwise the game
+goes on over the program's trace from the start to the anchor, as it always has. A cheat can't anchor near a forged
+checkpoint without a trace whose ops the referee refuses.
 A party silent past its move's deadline loses. A challenger may concede instead of picking: a checker that does
 loses (it accused), but a replica challenging the other replica that concedes (or never moves) before its first pick
 goes without blame: it never chose to accuse. Every move is a signed message and goes in the record with the evidence,
@@ -37,6 +44,7 @@ import numpy as np
 
 from . import merkle, referee
 from .merkle import LEAF, MerkleError
+from .verification import FINETUNE_FAST as ANCHOR_RULE
 
 MAX_EVIDENCE = 32 * 2**20  # a tile's inputs, for most ops; a tile that reads more is allowed evidence_cap's
 MAX_WEIGHTS = 256 * 2**20  # base-model weights one tile can need (a whole projection, for its backward)
@@ -451,6 +459,8 @@ class Game:
     evidence: bytes | None = None
     leaf: object = None  # the op picked, once it is one
     seed: int = 0  # the unit's, which the parties' program.Program needs
+    rule: int = 1  # the round's verification.FINETUNE_CHECK
+    anchor: bool = False  # the current range is a whole segment whose end the defender's next split may anchor
     # States the node built from the defender's own checkpoints (Coordinator._open_game): a split at a unit names them,
     # so a defender sends nothing it uploaded before. Not part of the game's record.
     ready: list = field(default_factory=list)
@@ -463,6 +473,7 @@ class Game:
 
     def start(self, prog) -> "Game":
         self.origin, self.lo, self.hi = (self.a, self.b), 0, len(self.node(prog).atoms)
+        self.anchor = self.rule >= ANCHOR_RULE and self.root[0] == "segment"
         return self
 
     @property
@@ -481,7 +492,7 @@ class Game:
                 "a": self.a, "b": self.b, "turn": self.turn, "roots": self.roots, "tile": self.tile,
                 "groups": [list(g) for g in groups(self.lo, self.hi)] if self.turn in ("split", "pick") else None,
                 "n": len(self.moves), "deadline": self.deadline, "outcome": self.outcome, "detail": self.detail,
-                "seed": self.seed, "played": self.played, "ready": list(self.ready)}
+                "seed": self.seed, "played": self.played, "ready": list(self.ready), "anchor": self.anchor}
 
     def entry(self) -> dict:
         """The game as the round's record keeps it."""
@@ -513,10 +524,11 @@ def whose(game: Game, who: str, move) -> str:
 
 
 def play(game: Game, prog, who: str, move: dict, *, check_states=None, evidence: bytes | None = None,
-         outside: Outside | None = None) -> None:
+         outside: Outside | None = None, anchor=None) -> None:
     """Apply one move `who` made. Raises MoveRefused for one that isn't taken. `check_states(roots)` (a live node)
     raises MoveRefused unless every state a split names is on the node; `evidence` is the evidence move's bytes
-    (whose sha256 the move names) and `outside` what the referee reads besides it."""
+    (whose sha256 the move names) and `outside` what the referee reads besides it. `anchor(game, root)` says whether
+    the claim the current range ends at holds against the state `root` (rule 4: verification.anchor_holds)."""
     from .program import Op, groups
 
     kind = whose(game, who, move)
@@ -534,12 +546,18 @@ def play(game: Game, prog, who: str, move: dict, *, check_states=None, evidence:
         n = len(groups(game.lo, game.hi))
         if not isinstance(roots, list) or len(roots) != n + 1 or not all(_hex64(r) for r in roots):
             raise MoveRefused(f"a split here is {n + 1} state roots, the ends of {n} children")
-        if roots[0] != game.a or roots[-1] != game.b:
+        anchored = roots[-1] != game.b and game.anchor and anchor is not None
+        if roots[0] != game.a or roots[-1] != game.b and not anchored:
             game.end("challenger", "the defender's children don't chain to the states it is defending")
             return
         if check_states is not None:
-            check_states(roots[1:-1])
-        game.roots, game.turn = list(roots), "pick"
+            check_states(roots[1:] if anchored else roots[1:-1])
+        if anchored:
+            if not anchor(game, roots[-1]):
+                game.end("challenger", "the claim isn't within rule 4 of the program's result its defender named")
+                return
+            game.b = roots[-1]
+        game.roots, game.turn, game.anchor = list(roots), "pick", False
     elif kind == "pick":
         child = move["pick"]
         g = groups(game.lo, game.hi)
@@ -561,6 +579,8 @@ def play(game: Game, prog, who: str, move: dict, *, check_states=None, evidence:
             if atom is not None:
                 game.path.append(g0)
                 game.lo, game.hi = 0, len(atom.atoms)
+                # A replica's game that came down to one segment: its end is a checkpoint, which may be anchored.
+                game.anchor = game.rule >= ANCHOR_RULE and game.root == ["unit"] and len(game.path) == 1
             else:
                 game.lo, game.hi = g0, g1
             game.turn = "split"

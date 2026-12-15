@@ -523,6 +523,7 @@ def unload() -> None:
     """Drop every loaded model (tests, and workers switching jobs)."""
     with _lock:
         _runtimes.clear()
+        _leans.clear()
 
 
 def train_segment(spec: LoraSpec, data: TokenDataset, theta: np.ndarray, unit_seed: int, start_step: int,
@@ -551,6 +552,207 @@ def train_segment(spec: LoraSpec, data: TokenDataset, theta: np.ndarray, unit_se
             node = prog.step(t)
             ex.run_atoms(node, 0, len(node.atoms), st, (node.label,))
         return join_theta(spec, {k: v.cpu().numpy() for k, v in st.items()})
+
+
+class _Lean:
+    """The model's forward and backward for the fast trainer (train_segment_fast): llm.Model's arithmetic, in float32,
+    with fewer and larger kernels. A step's sequences go through together; attention is PyTorch's fused kernel; the
+    query, key and value projections are one matmul; and when the card has room the frozen weights are kept as float32
+    (an exact cast) and layers aren't recomputed. None of that changes what is computed, only the rounding, which rule
+    4 allows for (verification.FINETUNE_FAST). Built once per runtime and spec."""
+
+    def __init__(self, rt: "_Runtime", spec: LoraSpec):
+        import torch
+
+        self.model, self.spec, self.arch = rt.model, spec, rt.model.arch
+        self.slots = rt.lora[spec]
+        dev = torch.device(rt.device)
+        layers = {n: t for n, t in self.model.w.items() if t.ndim == 2 and n.startswith("model.layers.")}
+        need = 4 * sum(t.numel() for t in layers.values())
+        free = torch.cuda.mem_get_info(dev)[0] if dev.type == "cuda" else 1 << 62
+        self.cache = need < 0.5 * free  # float32 copies of the frozen matrices, if they take under half of what's free
+        self.w32: dict = {}
+        a = self.arch
+        mods = {name: (a_t, s, shape) for name, a_t, s, shape in self.slots}
+        self.qkv = []  # per layer: (fused weight or None, fused bias or None, fused A or None, which projections)
+        for i in range(a.layers):
+            p = f"model.layers.{i}.self_attn."
+            names = [p + t + "_proj" for t in ("q", "k", "v")]
+            w = torch.cat([self.model.w[n + ".weight"] for n in names]) if self.cache else None
+            if w is not None:
+                w = w.float()
+            bias = None
+            if a.qkv_bias:
+                bias = torch.cat([self.model.w[n + ".bias"] for n in names])
+            adapted = [n in mods for n in names]
+            lora_a = torch.cat([mods[n][0] for n in names if n in mods]) if any(adapted) else None
+            self.qkv.append((w, bias, lora_a, names, adapted))
+        if self.cache:
+            for n, t in layers.items():
+                if not any(f"self_attn.{x}_proj" in n for x in "qkv"):
+                    self.w32[n] = t.float()
+        self.mods = mods
+
+    def weight(self, name):
+        w = self.w32.get(name)
+        return w if w is not None else self.model.w[name].float()
+
+    def proj(self, x, name, bs, scaling):
+        import torch.nn.functional as F
+
+        y = F.linear(x, self.weight(name + ".weight"), self.model.w.get(name + ".bias"))
+        ad = self.mods.get(name)
+        if ad is not None:
+            y = y + F.linear(F.linear(x, ad[0]), bs[name]) * scaling
+        return y
+
+    def layer(self, i, h, cos, sin, bs, scaling, flat, n, t):
+        """One layer on a step's tokens packed together, [tokens, hidden]: every projection runs on real tokens only,
+        and only attention sees them padded into [n, t] (at `flat`), where padding sits after each sequence's last
+        token and so no real one attends to it."""
+        import torch
+        import torch.nn.functional as F
+
+        a, w, p = self.arch, self.model.w, f"model.layers.{i}."
+        d, hd, kvh = a.hidden, a.head_dim, a.kv_heads
+        x = F.rms_norm(h, (d,), w[p + "input_layernorm.weight"], a.norm_eps)
+        fw, fb, fa, names, adapted = self.qkv[i]
+        if fw is not None:
+            qkv = F.linear(x, fw, fb)
+        else:
+            qkv = torch.cat([F.linear(x, self.model.w[nm + ".weight"].float()) for nm in names], -1)
+            if fb is not None:
+                qkv = qkv + fb
+        q, k, v = qkv.split([a.heads * hd, kvh * hd, kvh * hd], -1)
+        if fa is not None:
+            low = F.linear(x, fa).split(self.spec.rank, -1)
+            parts, j = [q, k, v], 0
+            for c, (nm, on) in enumerate(zip(names, adapted)):
+                if on:
+                    parts[c] = parts[c] + F.linear(low[j], bs[nm]) * scaling
+                    j += 1
+            q, k, v = parts
+        q, k, v = q.reshape(-1, a.heads, hd), k.reshape(-1, kvh, hd), v.reshape(-1, kvh, hd)
+        if a.qk_norm:
+            q = F.rms_norm(q, (hd,), w[p + "self_attn.q_norm.weight"], a.norm_eps)
+            k = F.rms_norm(k, (hd,), w[p + "self_attn.k_norm.weight"], a.norm_eps)
+
+        def padded(z):
+            return z.new_zeros(n * t, *z.shape[1:]).index_copy(0, flat, z).view(n, t, *z.shape[1:]).transpose(1, 2)
+        q, k, v = padded(q), padded(k), padded(v)
+        if i not in a.nope:
+            q = q * cos + torch.cat((-q[..., hd // 2:], q[..., :hd // 2]), -1) * sin
+            k = k * cos + torch.cat((-k[..., hd // 2:], k[..., :hd // 2]), -1) * sin
+        o = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=a.heads != kvh)
+        o = o.transpose(1, 2).reshape(n * t, a.heads * hd).index_select(0, flat)
+        h = h + self.proj(o, p + "self_attn.o_proj", bs, scaling)
+        x = F.rms_norm(h, (d,), w[p + "post_attention_layernorm.weight"], a.norm_eps)
+        g = self.proj(x, p + "mlp.gate_proj", bs, scaling)
+        u = self.proj(x, p + "mlp.up_proj", bs, scaling)
+        return h + self.proj(F.silu(g) * u, p + "mlp.down_proj", bs, scaling)
+
+    def loss(self, ids, mask, lens, bs, recompute: bool):
+        """Summed cross-entropy over the masked tokens of [n, t] sequences `lens` long, with B tensors `bs` by module
+        name."""
+        import torch
+        import torch.nn.functional as F
+        from torch.utils.checkpoint import checkpoint
+
+        from .arch import EMBED, NORM
+        from .llm import _HeadLoss
+
+        m, a = self.model, self.arch
+        ids, mask = ids.to(m.device), mask.to(m.device)
+        n, t = ids.shape
+        real = torch.arange(t)[None, :] < torch.as_tensor(lens)[:, None]
+        flat = torch.nonzero(real.reshape(-1))[:, 0].to(m.device)
+        h = m.w[EMBED][ids.reshape(-1).index_select(0, flat)].float()
+        cos, sin = m._tables(t)
+        for i in range(a.layers):
+            if recompute:
+                h = checkpoint(self.layer, i, h, cos, sin, bs, self.spec.scaling, flat, n, t, use_reentrant=False)
+            else:
+                h = self.layer(i, h, cos, sin, bs, self.spec.scaling, flat, n, t)
+        h = F.rms_norm(h, (a.hidden,), m.w[NORM], a.norm_eps)
+        h = h.new_zeros(n * t, a.hidden).index_copy(0, flat, h).view(n, t, a.hidden)
+        pick = mask[:, 1:].bool()
+        return _HeadLoss.apply(h[:, :-1][pick], m.head, ids[:, 1:][pick])
+
+
+_leans: dict = {}
+
+
+def _lean(rt: "_Runtime", spec: LoraSpec) -> _Lean:
+    key = (id(rt), spec)
+    if key not in _leans:
+        _leans.clear()  # one at a time: each holds float32 copies of a model's weights
+        _leans[key] = _Lean(rt, spec)
+    return _leans[key]
+
+
+def _fits_without_recompute(rt, spec: LoraSpec, tokens: int) -> bool:
+    """Whether a step's activations, kept for the backward rather than recomputed, fit in what the card has free:
+    about 20 floats a token a layer for each of hidden and ffn wide tensors, plus attention's few."""
+    import torch
+
+    dev = torch.device(rt.device)
+    if dev.type != "cuda":
+        return True
+    a = rt.model.arch
+    per_layer = tokens * (12 * a.hidden + 6 * a.ffn + 6 * (a.heads + 2 * a.kv_heads) * a.head_dim) * 4
+    return a.layers * per_layer < 0.6 * torch.cuda.mem_get_info(dev)[0]
+
+
+def train_segment_fast(spec: LoraSpec, data: TokenDataset, theta: np.ndarray, unit_seed: int, start_step: int,
+                       n_steps: int, lr: float, batch_size: int, backend=None, micro: int = 0) -> np.ndarray:
+    """The same Adam steps as `train_segment`, run as an ordinary float32 training loop (_Lean): each step's sequences
+    go through the model together, with autograd. It takes the same batches, the same loss and the same correctly
+    rounded Adam update, so only the gradients' rounding differs from the op-by-op program, by about what two devices'
+    do (measured: DESIGN.md §8, rule 4). `micro` splits a step's sequences into runs of that many, for cards short
+    of memory (0: all at once); it changes only the order gradients are added in."""
+    import torch
+
+    from .compute import pin_precision
+    from .model import batch_indices
+    from .program import join_theta, split_theta
+
+    rt = runtime(spec, data, device_of(backend))
+    b1, b2, eps = (float(np.float32(x)) for x in OPTIMIZERS[spec.optimizer])
+    c1m, c2m, lr32 = float(np.float32(1 - b1)), float(np.float32(1 - b2)), float(np.float32(lr))
+    with rt.busy:
+        pin_precision()  # float32 matmuls in full float32: TF32 would land outside rule 4's bounds
+        lean = _lean(rt, spec)
+        st = {k: torch.tensor(v, device=rt.device) for k, v in split_theta(spec, theta).items()}
+        bs = {name: st[f"B.{name}"].requires_grad_() for name, _, _, _ in rt.lora[spec]}
+        was = torch.are_deterministic_algorithms_enabled()
+        torch.use_deterministic_algorithms(False)  # fused attention's backward has no deterministic kernel; rule 4
+        try:                                       # takes rounding as it comes, and NaN-filling memory costs time
+            for t in range(start_step, start_step + n_steps):
+                idx = batch_indices(unit_seed, t, data.n_train, batch_size)
+                count = int(sum(int(data.train_mask[i, 1:int(data.train_len[i])].sum()) for i in idx))
+                ic = float(np.float32(1.0 / count)) if count else 0.0
+                for b in bs.values():
+                    b.grad = None
+                size = micro or len(idx)
+                for s in range(0, len(idx), size):
+                    ids, mask = data.batch(idx[s:s + size])
+                    if not mask[:, 1:].any():
+                        continue
+                    lens = data.train_len[idx[s:s + size]]
+                    recompute = not _fits_without_recompute(rt, spec, int(lens.sum()))
+                    (lean.loss(torch.from_numpy(ids), torch.from_numpy(mask), lens, bs, recompute) * ic).backward()
+                with torch.no_grad():  # tracer.r_adam_m, r_adam_v and r_adam_b, op for op
+                    c1 = float(np.float32(1 - ipow(b1, t + 1)))
+                    c2 = float(np.float32(1 - ipow(b2, t + 1)))
+                    for name, b in bs.items():
+                        g = b.grad if b.grad is not None else torch.zeros_like(b)
+                        m = st[f"m.{name}"] * b1 + g * c1m
+                        v = st[f"v.{name}"] * b2 + (g * g) * c2m
+                        st[f"m.{name}"], st[f"v.{name}"] = m, v
+                        b.sub_(((m / c1) / ((v / c2).sqrt() + eps)) * lr32)
+        finally:
+            torch.use_deterministic_algorithms(was)
+        return join_theta(spec, {k: v.detach().cpu().numpy() for k, v in st.items()})
 
 
 def evaluate(spec: LoraSpec, data: TokenDataset, theta: np.ndarray, backend=None) -> tuple[float, float]:

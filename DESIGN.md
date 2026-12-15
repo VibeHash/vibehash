@@ -662,6 +662,52 @@ Checkpoints are three times B's size (27.5 MB for Qwen3-0.6B at rank 16).
   recalibrated here. Validators refuse a new round that isn't rule 3, in a block that isn't version 5; rounds recorded
   by rules 1 and 2 replay and settle by them (`tests/test_rules_v5.py`, `NodeFreeRoundTests.test_a_replica_that_
   withdrew_is_blameless_from_rule_3`).
+- **Rule 4: a fast trainer, checked within rounding (2026-12-14, block version 6).** Rules 1 to 3 had every worker
+  train by running `program.py` op by op (`tracer.FastExecutor`), one chat at a time, so a dispute could re-run the
+  very ops it trained by. That trainer was most of what a fine-tune cost: on the cost-1 job (Qwen3-0.6B, rank 16, 2,251
+  everyday chats, batch 8, lr 5e-4, RTX 4070 SUPER) the network took 21 to 37 times the GPU time of a plain PEFT loop
+  to reach the same held-back loss, 6.1 times of it the trainer (`reports/Network cost vs one GPU.md`). Rule 4 lets
+  workers train, and checkers replay, with `finetune.train_segment_fast`: the same batches, loss and correctly rounded
+  Adam update, but a step's chats go through the model together with autograd, attention is PyTorch's fused kernel,
+  the query, key and value projections are one matmul, frozen weights are kept as float32 when the card has room, and
+  layers aren't recomputed when activations fit. Still float32 with TF32 off: only the rounding differs from the
+  program. Measured on cost-1 (one segment of 4 steps, from zero moments and from moments built up):
+
+  | | Share of rule 3's limits used (1.0 fails), zero / built up | B's distance, share of the segment's change, zero / built up |
+  |---|---|---|
+  | Fast trainer against the program, same GPU | 0.04 / 0.11 | 9e-4 / 2e-5 |
+  | Fast trainer, a step's chats added in another order | 0.015 / 0.09 | 2e-4 to 4e-4 / 7e-6 to 2e-5 |
+  | Another unit's batches | | 79% / 57% |
+  | Half its steps; half its chats | | 44% to 60% |
+  | Doubled learning rate; nothing run | | 95% to 101%; 100% |
+  | B pushed 5% of the segment's change further (`worker.NUDGE`) | | 5% |
+
+  Rule 3 allows B 0.1% of a segment's change from zero moments (flips set aside) and 1% (and 1e-4 of its size) from
+  moments built up, so every cheat above is at least 5 times outside it, and honest work at most a ninth of it.
+  m and v stayed under 1e-4 of their change in every honest run, against rule 3's 10%. bfloat16 was measured too and
+  refused: it lands 4% to 12% of a segment's change from the program and from itself in another order, so a bound
+  loose enough for it would pass a poisoned update of a tenth of each segment. Two things change with the trainer:
+  - **What a checker replays doesn't change.** Each of a claim's `CHECKERS` = 2 checkers still replays all of its
+    challenged segments, with the fast trainer. Sharing them out one each was tried and dropped: handed out in
+    order, a unit's last segment was never replayed, and a worker faking the second half of its unit was seen half
+    the time rather than always (`ProtocolTests.test_rounds_train_pay_catch_cheats_and_replay`).
+  - **A checker rejects only past `CHECK_SLACK` = 2 times rule 3's bounds** (`verification.replay_segment`), so what an
+    honest checker rejects, the referee rejects too (next).
+  - **A dispute's defender anchors the disputed segment** (`dispute.play`). The fast trainer's checkpoint isn't any op's
+    output, so a trace re-run by the program can't end at it. The defender's first split of a whole segment (a
+    rejected segment's game, or the segment a replica's challenger picked) may end at the program's own result from
+    the segment's start instead; the node holds the claim to that by rule 3 at its plain bounds
+    (`verification.anchor_holds`, written to the record as an `anchor` check and rechecked on replay), and the game
+    goes on over the program's trace from start to anchor as before. A claim further than rule 3 from the program's
+    result loses there; a defender that names a forged anchor, or none, has a trace whose last ops the referee
+    refuses. Disputes now cost the defender one op-by-op re-run of a segment, which only disputes ever pay.
+    An anchored split names one state more than a plain one, so moves are timed for it (`program.dispute_size`).
+    A job's validity is still judged by the split without the anchor, as before rule 4, so a job that was valid
+    stays valid and the block that posted it still applies; an anchored split can pass `MAX_SPLIT_BYTES` by one
+    state of B, m and v.
+  So the latitude rule 4 gives a cheat is rule 3's: an update off by up to about 1% of a segment's change in B (2%
+  where a checker sees it first). Rounds of rules 1 to 3 replay by their own rules; validators refuse a new round
+  that isn't rule 4 in a block that isn't version 6 (`tests/test_rules_v6.py`).
 - Lazy, freezer, shortcut and poisoner workers are all caught, and rounds
   replay and recheck from their records with no disputes
   (`test_finetune.ProtocolTests`).
@@ -1576,6 +1622,10 @@ chain. A node answers a worker's `register` from a release below its
 `min_client` with a 400 naming the upgrade. It's a nudge, not a rule: a
 client that names no version is taken as before, and anyone can send any
 User-Agent. Validators agreeing on an upgrade is still to do (§9).
+
+Version 6 comes with fine-tune check rule 4 (§8, "Rule 4: a fast trainer"): a node from before would refuse a rule-4
+round, and couldn't settle a game whose defender anchored a segment, so it refuses the block instead, and its workers
+are told to upgrade before they train or check by rule 3's trainer.
 
 Version 5 comes with fine-tune check rule 3 (§8, "Rule 3: B decides"): a node from before would refuse a rule-3 round
 and settle one differently (a replica that withdrew is blameless now), so it refuses the block instead, and its workers

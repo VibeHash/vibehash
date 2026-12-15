@@ -59,6 +59,7 @@ from .storage import NotSaved
 from .tasks import Commitment, InvalidJob, RetiredJob, Reveal, TrainingJob, Verdict, WorkUnit, commit_digest
 from .verification import (
     FINETUNE_CHECK,
+    anchor_holds,
     challenge_segments,
     check_commitment_signature,
     check_openings,
@@ -1416,7 +1417,8 @@ class Coordinator:
             r.record["checks"]["game"][gid] = [a, b]
         else:
             a, b = self._claim("game", gid, ends)
-        g = dg.Game(gid, uid, defender, challenger, why, list(root), a, b, seed=r.units[uid].seed)
+        g = dg.Game(gid, uid, defender, challenger, why, list(root), a, b, seed=r.units[uid].seed,
+                    rule=r.record["rules"].get("finetune_check", 1))
         if root == ["unit"] and not self.replaying:
             g.ready = self._checkpoint_states(job, r.reveals[key])
         r.games[gid] = g.start(self._program(job, uid))
@@ -1519,6 +1521,37 @@ class Coordinator:
                 if self.trace_blobs.tensor_root(blob, rows, cols) != troot:
                     raise dg.MoveRefused(f"state {root[:12]}…: {name} isn't uploaded, or doesn't hash as its manifest says")
 
+    def _anchor(self, job: TrainingJob, g, root: str) -> bool:
+        """Rule 4: whether the claim a game's range ends at holds against the program's result its defender anchored
+        the range at (dispute.play, verification.anchor_holds). Needs the three states' numbers, so like every check
+        on weights it's written to the record and read back on replay."""
+        def compute() -> bool:
+            before, claim, reference = (self._state_theta(job, x) for x in (g.a, g.b, root))
+            return bool(anchor_holds(job, before, claim, reference))
+        self.r.record["checks"].setdefault("anchor", {})
+        return self._claim("anchor", g.gid, compute)
+
+    def _state_theta(self, job: TrainingJob, root: str) -> np.ndarray:
+        """A dispute's state at a segment boundary as a checkpoint vector [B | m | v], from the blobs its manifest
+        names: the node's own (live), or the leader's (a replay). ValueError when they can't be had."""
+        from . import merkle
+        from .program import join_theta
+
+        get = self._replay_bytes if self.replaying else self._get_trace
+        m = get(root)
+        if m is None:
+            raise ValueError(f"state {root[:12]} isn't here")
+        arrays = {}
+        try:
+            for name, (_, blob, rows, cols) in merkle.parse_manifest(m).items():
+                raw = get(blob)
+                if raw is None or len(raw) != 4 * rows * cols:
+                    raise ValueError(f"state {root[:12]}: {name} isn't here")
+                arrays[name] = np.frombuffer(raw, "<f4").reshape(rows, cols)
+            return join_theta(job.spec, arrays)
+        except (KeyError, merkle.MerkleError) as e:
+            raise ValueError(f"state {root[:12]} isn't a checkpoint: {e}") from None
+
     def _weight_source(self, job: TrainingJob):
         if self.weight_source is not None:
             return self.weight_source(job)
@@ -1567,7 +1600,8 @@ class Coordinator:
                 return g.view()
         try:
             dg.play(g, self._program(job, g.unit), addr, move, evidence=evidence, outside=outside,
-                    check_states=None if self.replaying else self._check_states)
+                    check_states=None if self.replaying else self._check_states,
+                    anchor=lambda game, root: self._anchor(job, game, root))
         except dg.MoveRefused as e:
             raise ProtocolError(str(e)) from None
         g.moves.append(envelope if envelope is not None else {"from": addr, **body})

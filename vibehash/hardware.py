@@ -37,11 +37,14 @@ def total_memory_mb() -> int:
 
 def benchmark(job: TrainingJob, seconds: float = 1.0, backend=None) -> float:
     """Training FLOP/s this machine sustains on `job`, on `backend` (CPU or GPU)."""
-    theta = job.spec.init_params(job.init_seed)
-    train_segment(job.spec, job.data, theta, 0, 0, 1, job.lr, job.batch_size, backend)  # warm-up: GPU kernels compile here
+    from .verification import fast_training
+
+    theta, fast = job.spec.init_params(job.init_seed), fast_training(job)  # (the trainer its units will run on)
+    train_segment(job.spec, job.data, theta, 0, 0, 1, job.lr, job.batch_size, backend, fast=fast)  # warm-up: GPU kernels compile here
     steps, start = 0, time.perf_counter()
     while True:
-        theta = train_segment(job.spec, job.data, theta, 0, steps, job.checkpoint_every, job.lr, job.batch_size, backend)
+        theta = train_segment(job.spec, job.data, theta, 0, steps, job.checkpoint_every, job.lr, job.batch_size, backend,
+                              fast=fast)
         steps += job.checkpoint_every
         elapsed = time.perf_counter() - start
         if elapsed >= seconds:

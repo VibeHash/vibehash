@@ -733,10 +733,13 @@ class Party:
     def split(self, prog, view: dict, checkpoints=None) -> list[str]:
         """The state roots at the boundaries of the current range's children, as its training went. At a unit's top
         level the boundaries are segment ends, so with `checkpoints` (this worker's own for the unit, by index) they're
-        those, not re-run, and the node already holds the ones the unit's reveal opened (view["ready"])."""
+        those, not re-run, and the node already holds the ones the unit's reveal opened (view["ready"]). A whole
+        segment the game lets it anchor (view["anchor"], rule 4) ends at the program's own result rather than the
+        checkpoint, which the fast trainer made (dispute.play): the last child is run too."""
         from .program import groups
 
-        ready, bounds = set(view.get("ready") or ()), groups(view["lo"], view["hi"])[:-1]
+        anchor = bool(view.get("anchor"))
+        ready, bounds = set(view.get("ready") or ()), groups(view["lo"], view["hi"])[:None if anchor else -1]
         if checkpoints is not None and view["root"] == ["unit"] and not view["path"]:
             states = [self.states[self.adopt(checkpoints[g1])][0] for _, g1 in bounds]
         else:
@@ -747,7 +750,8 @@ class Party:
                 with self.gpu():
                     ex.run_atoms(node, g0, g1, st, where)
                 states.append(dict(st))
-        return [view["a"]] + self.publish_all(states, ready) + [view["b"]]
+        roots = self.publish_all(states, ready)
+        return [view["a"]] + (roots if anchor else roots + [view["b"]])
 
     def evidence(self, prog, view: dict) -> bytes:
         from .dispute import Outside, make_evidence
