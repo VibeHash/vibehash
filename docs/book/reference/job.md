@@ -39,7 +39,7 @@ vibehash job status fruit-demo
 Follow a training job live, until its budget is spent: accuracy climbing round by round, budget left, events.
 
 ```
-vibehash job watch [-h] [--node NODE] [--plain] [--tor] [--proxy URL] [--tor-mode {control-only,strict}] [job_id]
+vibehash job watch [-h] [--node NODE] [--plain] [--stop-when-flat [PERCENT]] [--wallet WALLET] [--fee FEE] [--code CODE] [--tor] [--proxy URL] [--tor-mode {control-only,strict}] [job_id]
 ```
 
 Arguments:
@@ -50,6 +50,10 @@ Flags:
 
 - `--node NODE`: node address (default: the one `setup` saved).
 - `--plain`: print a line per event instead of the live dashboard.
+- `--stop-when-flat PERCENT`: cancel the job, so the budget left comes back, once held-back loss fell by less than PERCENT (default 0.5) in each of its last two trained rounds; needs the poster's wallet.
+- `--wallet WALLET`: wallet file (default: the one `setup` saved).
+- `--fee FEE`: transaction fee in VIBE, paid to the block's proposer (default: the node's minimum).
+- `--code CODE`: the authenticator code, when `wallet mfa on` is set (default $VIBEHASH_CODE, else asked for); each code is good once.
 - `--tor`: send this command's node traffic through Tor (a local Tor on 9050, or Tor Browser's on 9150), resolving the node's name inside Tor.
 - `--proxy URL`: send it through this SOCKS proxy instead: socks5h://HOST:PORT (socks5:// would resolve the node's name on this computer, so it is refused).
 - `--tor-mode {control-only,strict}`: control-only: JSON through the proxy, transfers of over 50 MB (checkpoints) direct; strict: everything through it, big transfers refused (default: strict for wallet, send, stake, unstake and job posting, else control-only).

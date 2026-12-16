@@ -49,6 +49,8 @@ from .model import ModelSpec
 from .tasks import SYN_PER_VIBE, InvalidJob, TrainingJob
 from .watch import DEFAULT_PORT as WATCH_PORT
 
+FLAT_PERCENT = 0.5  # `job watch --stop-when-flat`'s default: trainui.STOP_GAIN in percent (trainui loads the dashboard)
+
 ADMIN_PORT = 7546  # the admin app's local server (admin.DEFAULT_PORT; not imported: the admin module is for admins only)
 
 
@@ -1545,12 +1547,13 @@ def cmd_job_status(a):
         print(f"Watch it train live: {prog()} job watch {job_id}")
 
 
-def _follow(job_id: str, url: str, budget: int | None = None, posted: bool = False, plain: bool = False) -> None:
+def _follow(job_id: str, url: str, budget: int | None = None, posted: bool = False, plain: bool = False,
+            stop=None) -> None:
     """Follow a training job until its budget is spent, or Ctrl+C: the live dashboard on a terminal, else a log line
-    per event. Then say where it stands, and what's next."""
+    per event. Then say where it stands, and what's next. `stop`: JobWatch's, for --stop-when-flat."""
     from . import records, trainui
 
-    watch = trainui.JobWatch(job_id, url, budget=budget, posted=posted)
+    watch = trainui.JobWatch(job_id, url, budget=budget, posted=posted, stop=stop)
     folder = records.job_folder(job_id)
     if folder is not None:  # its rounds, kept in ~/.vibehash/jobs/<job> as they land
         watch.history = records.JobHistory(job_id, folder, watch.api)
@@ -1589,7 +1592,32 @@ def cmd_job_watch(a):
         except ValueError:
             pass  # an answer that isn't JSON: the dashboard shows what's wrong, and keeps asking
     budget = posted.get("budget")
-    _follow(job_id, url, budget=budget if isinstance(budget, int) else None, posted=bool(posted), plain=a.plain)
+    _follow(job_id, url, budget=budget if isinstance(budget, int) else None, posted=bool(posted), plain=a.plain,
+            stop=_flat_stop(a, job_id, url))
+
+
+def _flat_stop(a, job_id: str, url: str):
+    """`job watch --stop-when-flat`: (gain, cancel) for JobWatch, or None. The wallet is unlocked, and its code asked
+    for (`wallet mfa`), before the dashboard starts, so the cancel can go out unattended; it must be the job's owner's."""
+    if a.stop_when_flat is None:
+        return None
+    if not 0 < a.stop_when_flat < 100:
+        sys.exit("error: --stop-when-flat takes a percentage above 0 and below 100, such as 0.5")
+    keys = load_wallet(wallet_of(a))
+    node = NodeClient(url)
+    try:
+        owner = node.get(f"/job/{job_id}").get("owner")
+    except NodeError as e:
+        sys.exit(f"error: can't ask {url} about {job_id}: {e}")
+    if owner != keys.address:
+        sys.exit(f"error: {job_id} was posted by another wallet, so this one can't cancel it; --wallet names yours")
+    _gate(a, keys, "cancel_job")
+
+    def cancel() -> str:
+        fee = node.min_fee() if a.fee is None else a.fee
+        txid = node.send_tx(keys, "cancel_job", "system", 0, job_id, fee)
+        return f"cancel-job {txid} sent with a {fmt(fee)} fee; the budget left comes back in the next block"
+    return a.stop_when_flat / 100, cancel
 
 
 def cmd_job_download(a):
@@ -2706,6 +2734,10 @@ def parser() -> argparse.ArgumentParser:
                      "round, budget left, events")
     p.add_argument("job_id", nargs="?", help="default: the last job you trained"); p.add_argument("--node", help=NODE)
     p.add_argument("--plain", action="store_true", help="print a line per event instead of the live dashboard")
+    p.add_argument("--stop-when-flat", nargs="?", type=float, const=FLAT_PERCENT, metavar="PERCENT",
+                   help="cancel the job, so the budget left comes back, once held-back loss fell by less than PERCENT "
+                   f"(default {FLAT_PERCENT:g}) in each of its last two trained rounds; needs the poster's wallet")
+    p.add_argument("--wallet", help=WALLET); _fee_flag(p); _code_flag(p)
     p.set_defaults(fn=cmd_job_watch)
     p = j.add_parser("download", help="save a job's trained model to use with `predict`, a fine-tune's LoRA adapter, or "
                      "with --merged the whole fine-tuned model")

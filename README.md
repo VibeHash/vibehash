@@ -333,7 +333,9 @@ budget is spent: a forge where the model is a blade that grows with its
 accuracy, accuracy and loss charted round by round, the units accepted, the
 budget left, and whether it's the job's turn to train. Ctrl+C stops watching,
 not training; `job watch` picks it up again, `job status` prints a
-summary and `job history` the rounds one by one. `job download` saves the
+summary and `job history` the rounds one by one. `job watch --stop-when-flat`
+cancels the job once its held-back loss stops improving (by less than 0.5% in
+each of two trained rounds), so the budget left comes back. `job download` saves the
 model as one file (`my-data-model.npz`, with how it was trained beside it),
 and `predict` labels new rows (`--out predictions.csv` saves them all).
 `python -m vibehash example` writes a sample, `fruit.csv`, to try first. On

@@ -519,11 +519,21 @@ def runtime(spec: LoraSpec, data: TokenDataset, device: str, progress=None) -> _
         return rt
 
 
-def unload() -> None:
-    """Drop every loaded model (tests, and workers switching jobs)."""
+def unload(device: str | None = None) -> None:
+    """Drop every loaded model (tests), or every one on `device` (a worker making room for another job's model)."""
     with _lock:
-        _runtimes.clear()
-        _leans.clear()
+        gone = [k for k in _runtimes if device is None or k[1] == device]
+        ids = {id(_runtimes[k]) for k in gone}
+        for key in gone:
+            del _runtimes[key]
+        for key in [k for k in _leans if k[0] in ids]:
+            del _leans[key]
+
+
+def loaded(device: str) -> set[str]:
+    """The manifests of the base models loaded on `device`."""
+    with _lock:
+        return {m for m, d in _runtimes if d == device}
 
 
 def train_segment(spec: LoraSpec, data: TokenDataset, theta: np.ndarray, unit_seed: int, start_step: int,
