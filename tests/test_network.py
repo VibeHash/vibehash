@@ -773,6 +773,40 @@ class DistantDefenderTest(unittest.TestCase):
                           if s[0] == workers[0].address], "the honest defender wasn't slashed")
 
 
+@unittest.skipIf(importlib.util.find_spec("torch") is None, "needs PyTorch")
+class BaseModelMemoryTest(unittest.TestCase):
+    def test_a_worker_lets_go_of_another_jobs_model_when_the_next_one_needs_the_room(self):
+        """A worker mining every job kept each fine-tune's base model loaded for good, so a small job's model left a
+        12 GB card too little for a big job's. It lets go of the others when they leave less than the job needs, and
+        keeps them when there's room for both."""
+        from tests.finetune_fixtures import TinyModel
+        from vibehash import finetune
+
+        home = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(home.cleanup)
+        small, big = TinyModel(Path(home.name)).use(self), TinyModel(Path(home.name), seed=1)
+        c = WorkerClient("http://127.0.0.1:9", KeyPair.generate(b"room"), device="cpu", cache_dir=Path(home.name) / "c")
+
+        def job(tiny, name):
+            data = tiny.dataset()
+            j = TrainingJob(name, "req", 0, 10, spec=tiny.spec(), data_source={"kind": "tokens", "sha256": "0" * 64},
+                            memory_mb=2048)
+            j.attach_data(data, "0" * 64)
+            return j
+        a, b = job(small, "small-job"), job(big, "big-job")
+        c._load_base(a)
+        with mock.patch.object(WorkerClient, "_free_mb", return_value=10_000):  # room for both
+            c._load_base(b)
+        self.assertEqual(finetune.loaded("cpu"), {a.spec.manifest, b.spec.manifest})
+        with mock.patch.object(WorkerClient, "_free_mb", return_value=1_000), \
+                mock.patch("torch.cuda.empty_cache"):  # not room for both: only the round's job's model stays
+            finetune.unload("cpu")
+            c._load_base(a)
+            c._load_base(b)
+        self.assertEqual(finetune.loaded("cpu"), {b.spec.manifest})
+        self.assertIsNone(WorkerClient._free_mb("cpu"))  # system memory is the operating system's to page
+
+
 class RegisterWhileCheckingTest(unittest.TestCase):
     def test_a_worker_registers_while_its_last_rounds_checks_finish(self):
         """An Evo check takes up to a minute and the register phase 3 s: a worker that waited for its checks before
@@ -826,6 +860,113 @@ class RerunRoundTest(unittest.TestCase):
         status["attempt"] = "b"
         c.step()
         self.assertNotIn(5, c.uploaded)
+
+    def test_a_worker_that_keeps_being_given_the_score_scores_ahead(self):
+        """On a network of a few staked workers each one scores every round's start: such a worker scores it while the
+        round waits on others' units, and its score task then answers at once, from the one score."""
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        c = WorkerClient("http://127.0.0.1:9", KeyPair.generate(b"ahead"), device="cpu", cache_dir=tmp.name)
+        job = TrainingJob("j", "req", 0, 10)
+        scored = []
+        c._round_start = lambda rnd, job: f"start of {rnd}"
+        c.worker.score = lambda job, start: scored.append(start) or (1.5, 0.5)
+        self.assertFalse(c._scores_ahead())  # nothing to go by yet
+        c.scored.extend([True, False, True])
+        self.assertTrue(c._scores_ahead())
+        c._prescore(7, job)
+        c._prescore(7, job)  # once a round
+        self.assertEqual(c._start_score(7, job), (1.5, 0.5))
+        self.assertEqual(scored, ["start of 7"])
+        self.assertEqual(c._start_score(8, job), (1.5, 0.5))  # not scored ahead: scored when asked
+        self.assertEqual(scored, ["start of 7", "start of 8"])
+        c.worker.score = lambda job, start: 1 / 0
+        c._prescore(9, job)
+        self.assertIsInstance(c.prescores[9].exception(), ZeroDivisionError)
+        c.worker.score = lambda job, start: scored.append(start) or (2.0, 0.25)
+        self.assertEqual(c._start_score(9, job), (2.0, 0.25))  # scoring ahead failed: scored when asked
+        c.scored.extend([False] * 6)
+        self.assertFalse(c._scores_ahead())  # seldom a scorer of late: the work would mostly be wasted
+        del c._round_start
+        c.node = mock.Mock()
+        c.node.get.return_value = {"round": 11, "blob": "0" * 64}
+        with self.assertRaisesRegex(NodeError, "round 10 is over"):  # asked too late: not the next round's start
+            c._round_start(10, job)
+        c.node.download.assert_not_called()
+
+    def test_a_check_starts_once_its_own_checkpoints_are_in(self):
+        """A checker fetched every task's checkpoints before replaying any: on a slow link, the whole download came
+        before the first replay. Each task now starts once its own are in, while the rest still come down."""
+        from vibehash.tasks import WorkUnit
+        from vibehash.wire import blob_openings_out
+
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        c = WorkerClient("http://127.0.0.1:9", KeyPair.generate(b"fetcher"), device="cpu", cache_dir=Path(tmp.name) / "c")
+        job = TrainingJob("j", "req", 0, 10)
+        far = BlobStore(Path(tmp.name) / "node")
+        ids = [far.put_array(np.full(job.spec.n_params, i, dtype=np.float32), job.wire_dtype) for i in range(6)]
+        unit = WorkUnit.make(job, 5, 0, b"\0" * 32)
+        tasks = [{"task_id": f"t{k}", "unit": unit.to_dict(), "segments": [0],
+                  "openings": blob_openings_out({0: (ids[2 * k], []), 1: (ids[2 * k + 1], [])})} for k in range(3)]
+
+        def download(kind, bid, store, size=None, check=None):
+            if not store.has(bid):  # (as NodeClient.download: a blob already here isn't asked for)
+                time.sleep(0.3)  # a slow link
+                store.write_chunk(bid, 0, far.path(bid).read_bytes(), far.size(bid))
+            return store.path(bid)
+        c.node = mock.Mock()
+        c.node.download.side_effect = download
+        had = []
+        c.worker.verify = lambda job, unit, openings, segments, stop=None: had.append(
+            sum(c.blobs.has(b) for b in ids)) or (True, None)
+        c._verdict = lambda rnd, kind, body: None
+        c.seen, c.stats.phase_ends = (5, "verify"), 0
+        c._answer(5, job, tasks)
+        self.assertEqual(len(had), 3)
+        self.assertLess(had[0], 6, "the first check waited for every task's checkpoints")
+        self.assertEqual(had[-1], 6)
+
+    def test_a_unit_that_never_got_committed_is_let_go_of(self):
+        """A unit whose upload or commitment failed is never revealed, so nothing tidies it later: its checkpoints were
+        held until the worker stopped (and on Windows, mapped, so pruning the folder left them on disk)."""
+        from vibehash.model import params_hash
+        from vibehash.tasks import WorkUnit
+
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        c = WorkerClient("http://127.0.0.1:9", KeyPair.generate(b"uncommitted"), device="cpu", cache_dir=tmp.name)
+        job = TrainingJob("j", "req", 0, 10, units_per_round=2)
+        bid = c.blobs.put_array(job.spec.init_params(job.init_seed), job.wire_dtype)
+        start = c.blobs.load(bid, job.wire_dtype, job.spec.n_params)
+        units = [WorkUnit.make(job, 5, i, params_hash(start)) for i in range(2)]
+        c.jobs["j"], c.speed["j"] = job, 1e9
+        c._follow_leader = lambda: {"genesis_hash": "g", "height": 4, "round": 5, "attempt": "a", "phase": "compute",
+                                    "phase_ends": 0, "job_id": "j"}
+        c.node = mock.Mock()
+        c.node.signed.return_value = {"units": [u.to_dict() for u in units]}
+        c.node.get.return_value = {"blob": bid}
+        c._send_unit = lambda rnd, job, arrays, cm: (0.0, cm.unit_id == units[1].unit_id)  # the first one fails
+        c.step()
+        self.assertEqual([u.unit_id for u in c.units[5]], [units[1].unit_id])
+        self.assertEqual(set(c.worker._work), {units[1].unit_id})
+
+    def test_what_a_worker_did_in_old_rounds_is_forgotten(self):
+        """Each phase a worker plays, and each dispute move the node takes, is noted so it isn't done twice. They were
+        kept for good, so a worker running for weeks held hundreds of thousands: now a hundred rounds' worth."""
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        c = WorkerClient("http://127.0.0.1:9", KeyPair.generate(b"forget"), device="cpu", cache_dir=tmp.name)
+        status = {"genesis_hash": "g", "height": 4, "round": 5, "attempt": "a", "phase": "reveal", "phase_ends": 0}
+        c._follow_leader = lambda: dict(status)
+        for rnd in range(5, 400):
+            status["round"] = rnd
+            c.done[(rnd, "a", "reveal")] = True  # nothing to do in it
+            c.moved.add((rnd, "game", 0))
+            c.step()
+        self.assertEqual(min(k[0] for k in c.done), 399 - 100)
+        self.assertEqual(len(c.done), 101)
+        self.assertEqual(min(k[0] for k in c.moved), 399 - 100)
 
 
 class LiveNetworkTest(unittest.TestCase):

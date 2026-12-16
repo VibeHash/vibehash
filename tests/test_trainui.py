@@ -564,3 +564,45 @@ class CommandTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StopWhenFlatTests(unittest.TestCase):
+    """`job watch --stop-when-flat`: a job that has stopped improving is cancelled, so its budget left comes back."""
+
+    @staticmethod
+    def rounds(*losses, accepted=4):
+        return [{"height": 10 + i, "accepted_units": accepted, "val_loss": loss, "val_acc": 0.5}
+                for i, loss in enumerate(losses)]
+
+    def test_flat_takes_two_trained_rounds_of_small_gains(self):
+        ft = lambda *losses: trainui.flat(trainui.parse_job(job_reply(rounds=self.rounds(*losses))).rounds, True)
+        self.assertIsNone(ft(2.461, 1.189, 1.150, 1.131))  # still falling: 3.3%, 1.7%
+        self.assertIsNone(ft(2.461, 1.189, 1.150, 1.131, 1.124))  # 0.6%: one small step isn't flat
+        self.assertIn("+0.4%, -0.1%", ft(1.193, 1.154, 1.136, 1.131, 1.132) or "")  # 0.4% and -0.1%: flat
+        self.assertIsNone(ft(1.2))  # nothing to go by
+        idle = self.rounds(1.2, 1.1, 1.1, 1.1)
+        for r in idle[1:]:
+            r["accepted_units"] = 0  # rounds nobody trained in don't count as flat
+        self.assertIsNone(trainui.flat(trainui.parse_job(job_reply(rounds=idle)).rounds, True))
+
+    def test_a_watch_cancels_a_flat_job_once(self):
+        node = FakeNode(job_reply(rounds=self.rounds(2.4, 1.2, 1.15)))
+        sent = []
+        watch = watching(node, stop=(0.005, lambda: sent.append(1) or "cancel-job sent"))
+        self.assertEqual(sent, [])
+        node.job = job_reply(rounds=self.rounds(2.4, 1.2, 1.15, 1.149, 1.1485))
+        for _ in range(2):
+            watch._job_at = 0
+            watch.poll()
+        self.assertEqual(sent, [1])
+        said = [text for _, _, text in watch.events]
+        self.assertIn("cancel-job sent", said)
+        self.assertTrue(any("it has stopped improving; cancelling it" in s for s in said), said)
+
+    def test_a_cancel_that_fails_is_said(self):
+        node = FakeNode(job_reply(rounds=self.rounds(1.2, 1.15, 1.149, 1.1485)))
+        watch = watching(node, stop=(0.005, lambda: 1 / 0))
+        self.assertTrue(any("couldn't cancel" in text for _, _, text in watch.events))
+
+    def test_the_command_line_default_is_the_dashboards(self):
+        self.assertEqual(cli.FLAT_PERCENT / 100, trainui.STOP_GAIN)
