@@ -34,7 +34,7 @@ class VersionTests(unittest.TestCase):
     def test_block_version_5_brings_rule_3(self):
         """A node from before would refuse a rule-3 round and settle one differently, so the block version moves with
         the rule: such a node refuses the block, and its workers are told to upgrade."""
-        self.assertEqual((ledger.VERSION, FINETUNE_CHECK), (5, 3))
+        self.assertGreaterEqual((ledger.VERSION, FINETUNE_CHECK), (5, 3))  # (rule 4 and version 6 followed)
         self.assertGreater(MOMENT_BOUND, CROSS_GPU_V * 3, "the bound keeps 3 times the measured noise")
 
 

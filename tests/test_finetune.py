@@ -167,15 +167,33 @@ class SpecTests(unittest.TestCase):
         from vibehash.tasks import MOVE_GPU_FLOPS, MOVE_UPLOAD
 
         job = job_of(spec=spec_of(seq_len=64), lr=5e-4, batch_size=8, steps_per_unit=16, checkpoint_every=4)
+        moves, was = dispute_size(job.spec, job.batch_size, job.n_segments, job.checkpoint_every, anchored=False)
+        self.assertEqual((moves, round(was / 1e6, 1)), (13, 82.6))
+        # From rule 4 a segment's split names its three steps' ends and the anchor (dispute.play): one state more,
+        # 110 MB, and moves are timed for that.
         moves, split = dispute_size(job.spec, job.batch_size, job.n_segments, job.checkpoint_every)
-        self.assertEqual((moves, round(split / 1e6, 1)), (13, 82.6))
+        self.assertEqual((moves, round(split / 1e6, 1)), (13, 110.1))
+        self.assertEqual(job.phase_lengths()["move"], job.move_seconds(split))
         t = Node.times_for(SimpleNamespace(times=PhaseTimes()), job)
         self.assertAlmostEqual(t.verify_s, 53.8, places=1)  # what a move had in round 7280
         seg = job.unit_flops / job.n_segments / MOVE_GPU_FLOPS
         self.assertGreater(t.move_s, seg + split / MOVE_UPLOAD)  # a segment re-run and the split sent, at 10 Mbit/s
         self.assertGreater(t.move_s, job.n_segments * seg)  # a pick at the unit re-runs all of it
-        self.assertLess(split / MOVE_UPLOAD, 53.8 * 1.25)
+        self.assertLess(was / MOVE_UPLOAD, 53.8 * 1.25)  # round 7280's split, before anchors
         self.assertLessEqual(t.dispute_s, 3600)
+
+    def test_a_job_that_was_valid_stays_valid(self):
+        """Rule 4's anchor adds a state to a segment's split. A job is still judged by the split without it, as
+        0.5.29 judged it: a rank-80 job's split was 394 MB then and is 525 MB anchored, over MAX_SPLIT_BYTES. Were it
+        refused now, the block that posted it would no longer apply."""
+        from vibehash.program import dispute_size
+        from vibehash.tasks import MAX_SPLIT_BYTES
+
+        job = job_of(spec=spec_of(rank=80, seq_len=64), lr=5e-4)
+        job.validate()
+        size = (job.spec, job.batch_size, job.n_segments, job.checkpoint_every)
+        self.assertLessEqual(dispute_size(*size, anchored=False)[1], MAX_SPLIT_BYTES)
+        self.assertGreater(dispute_size(*size)[1], MAX_SPLIT_BYTES)
 
     def test_the_tree_is_as_deep_as_the_reviewer_measured(self):
         """The second review's finding 6 (t_depth): Qwen3-4B's games take 15 to 21 moves with its settings, Qwen3-0.6B's
@@ -1454,7 +1472,10 @@ class NodeFreeRoundTests(unittest.TestCase):
         self.assertTrue(twins, "a tampering worker's unit was replicated")
         by_defender = {g.defender: g for g in twins}
         self.assertEqual(by_defender[cheat].outcome, "challenger", by_defender[cheat].detail)
-        self.assertIn("attn_dv", by_defender[cheat].detail)
+        # By rule 4 (verification.FINETUNE_FAST) its honest re-run of the segment it was caught in is its anchor, and
+        # its tampered claim is too far from that to stand: it loses there, before any op.
+        self.assertTrue(any(w in by_defender[cheat].detail for w in ("attn_dv", "isn't within rule 4")),
+                        by_defender[cheat].detail)
         honest = [g for g in twins if g.defender != cheat]
         self.assertTrue(honest and all(g.outcome == "conceded" for g in honest))
         res = self.results(rep)
@@ -1694,6 +1715,8 @@ class NodeFreeRoundTests(unittest.TestCase):
         with open(d / "round.pkl", "wb") as f:
             evidence = {m["body"]["move"]["evidence"]: self.proto.coord._get_trace(m["body"]["move"]["evidence"])
                         for e in rep.record["games"] for m in e["moves"] if "evidence" in m["body"]["move"]}
+            # Rule 4's anchors are rechecked from the states the parties put on the leader: the leader's blobs.
+            evidence |= self.proto.coord.trace_blobs.data
             pickle.dump({"before": self.before, "block": rep.block, "record": rep.record, "arrays": arrays,
                          "path": str(self.path), "sha": self.sha, "evidence": evidence}, f)
         script = BLOCK_TORCH + """

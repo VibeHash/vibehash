@@ -271,7 +271,10 @@ class TrainingJob:
         # (the third review's finding B).
         from .program import dispute_size
 
-        moves, split = dispute_size(self.spec, self.batch_size, self.n_segments, self.checkpoint_every)
+        # (Sized without a segment's anchor, which rule 4 added to a split: with it, a job posted before could be
+        # refused now, and the block that posted it with it. An anchored split can pass this bound by one state of
+        # the adapters' B, m and v, and moves are timed for that: phase_lengths.)
+        moves, split = dispute_size(self.spec, self.batch_size, self.n_segments, self.checkpoint_every, anchored=False)
         need(split <= MAX_SPLIT_BYTES,
              f"a dispute over one of its units would upload {split / 2**20:.0f} MB of states in one move, more than "
              f"{MAX_SPLIT_BYTES // 2**20} MB: use fewer steps a segment, shorter sequences or fewer LoRA targets")

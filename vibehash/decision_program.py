@@ -329,7 +329,7 @@ class _Item:
 
 
 @functools.lru_cache(maxsize=64)
-def dispute_size(spec, batch_size: int, segments: int, per_segment: int) -> tuple[int, int]:
+def dispute_size(spec, batch_size: int, segments: int, per_segment: int, anchored: bool = True) -> tuple[int, int]:
     """program.dispute_size for a decision model: the tree of a stand-in item of seq_len tokens with two options (how
     many ops an item has, and their shapes, depend on its length and its options alone; an option adds a row to the
     scorer's tensors, which are small beside the layers')."""
@@ -341,4 +341,4 @@ def dispute_size(spec, batch_size: int, segments: int, per_segment: int) -> tupl
     data = types.SimpleNamespace(arch=lambda: arch, item=item, n_train=1)
     p = DecisionProgram(spec, data, 1e-4, 1, 0)
     micros = [_Item(p, 0, 1, first).atoms() for first in (True, False)]
-    return tree_size(p, micros, spec, batch_size, segments, per_segment)
+    return tree_size(p, micros, spec, batch_size, segments, per_segment, anchored)
