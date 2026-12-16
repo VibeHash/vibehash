@@ -44,7 +44,7 @@ from pathlib import Path
 import numpy as np
 
 from .finetune import (_BASE, _SHA, MAX_SEQ_LEN, MAX_VAL, OPTIMIZERS, SEQ_STEP, DataError, LoraSpec, TokenDataset,
-                       _ARRAYS)
+                       _ARRAYS, load_tokenizer)
 
 FAMILY = "laya"
 # What LoRA can adapt, in their order: the encoder's four projections in each layer, the head's four in each of its
@@ -504,11 +504,7 @@ class LayaTokenizer:
     Laya builds (laya.common.build_head and build_sequence), from the files its manifest pins."""
 
     def __init__(self, tokenizer_json: bytes, tokenizer_config: dict):
-        try:
-            from tokenizers import Tokenizer
-        except ImportError:
-            raise DataError("fine-tuning needs the `tokenizers` package: pip install \"vibehash[finetune]\"") from None
-        self.tok = Tokenizer.from_str(tokenizer_json.decode("utf-8"))
+        self.tok = load_tokenizer(tokenizer_json)
         names = {k: tokenizer_config.get(k) for k in ("cls_token", "sep_token", "mask_token")}
         names = {k: v.get("content") if isinstance(v, dict) else v for k, v in names.items()}
         ids = {k: self.tok.token_to_id(v) if isinstance(v, str) else None for k, v in names.items()}
