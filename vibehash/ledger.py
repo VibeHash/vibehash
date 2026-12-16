@@ -93,7 +93,12 @@ STARTER_ESCROW = 1
 #      dispute's defender anchors the disputed segment at the op-by-op program's result (dispute.play). The
 #      ledger's own rules are version 4's. A node from before would refuse a rule-4 round and couldn't referee its
 #      anchored games; now it refuses the block, and its workers are told to upgrade (client.too_old).
-VERSION = 6
+#   7: a transfer's recipient must be an address some key can make (crypto.is_canonical_address: vibe1 and 36 hex
+#      digits in small letters). Before, the ledger credited any recipient starting vibe1, and coins sent to another
+#      spelling, a checksummed address included, could never be spent. Nodes already refused such a transfer by relay
+#      policy (_relayable); from 7 a block holding one is invalid, so a leader can't put one in either.
+VERSION = 7
+CANONICAL_VERSION = 7
 RETIRED_VERSION = 5
 DECISION_VERSION = 5
 FINETUNE_VERSION = 3
@@ -108,6 +113,8 @@ VALIDATOR_DELAY = 10
 # evidence block (unbonding coins are released before a block's user txs, _settle_first). It also bounds how much
 # history of the validator set each node keeps (State.voters).
 EVIDENCE_WINDOW = UNBONDING_ROUNDS
+NOT_CANONICAL = ("a transfer's recipient must be written as the ledger holds addresses (vibe1 and 36 hex digits in "
+                 "small letters): no key could ever spend coins sent to any other spelling")
 MAX_EVIDENCE_BYTES = 1024  # an evidence tx's memo: about 560 bytes for two votes' ids and signatures
 EVIDENCE_KINDS = ("proposal", "prevote", "precommit")
 MAX_BLOCK_ID = 64  # characters: a block id is its hash in hex; a message naming anything longer isn't evidence
@@ -544,6 +551,8 @@ def _apply_user_tx(s: State, tx: Tx, height: int, chain_id: str, version: int,
     if tx.kind == "transfer":
         if tx.recipient in (SYSTEM, BURN) or not tx.recipient.startswith("vibe1"):
             raise InvalidBlock("bad recipient")
+        if version >= CANONICAL_VERSION and not is_canonical_address(tx.recipient):
+            raise InvalidBlock(NOT_CANONICAL)
         s._debit(tx.sender, tx.amount)
         s._credit(tx.recipient, tx.amount)
     elif tx.kind == "stake":
@@ -832,12 +841,10 @@ def _relayable(tx: Tx) -> None:
     if tx.size() > MAX_TX_BYTES:
         raise InvalidBlock(f"transaction too big: nodes relay up to {MAX_TX_BYTES} bytes")
     if tx.kind == "transfer" and not is_canonical_address(tx.recipient):
-        # The ledger takes any recipient starting vibe1 (_apply_user_tx), capitals and all, and credits that exact
-        # string. No key's address_of makes anything but vibe1 and 36 small hex digits, so coins sent to another
-        # spelling, a checksummed address included, could never be spent. Policy for now: making it a rule changes
-        # which blocks are valid, so it waits for a block version.
-        raise InvalidBlock("a transfer's recipient must be written as the ledger holds addresses (vibe1 and 36 hex "
-                           "digits in small letters): no key could ever spend coins sent to any other spelling")
+        # A rule from block version 7 (CANONICAL_VERSION); before it the ledger credited any recipient starting vibe1,
+        # so blocks of older versions on disk may still hold one. Refused here for every version: no key's address_of
+        # makes anything but vibe1 and 36 small hex digits, so coins sent to another spelling could never be spent.
+        raise InvalidBlock(NOT_CANONICAL)
     if tx.kind in ("transfer", "stake", "unstake") and len(tx.memo.encode()) > MAX_NOTE_BYTES:
         raise InvalidBlock(f"a {tx.kind} memo is a note of at most {MAX_NOTE_BYTES} bytes")
     if tx.kind == "post_job":

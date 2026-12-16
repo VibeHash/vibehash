@@ -214,6 +214,11 @@ class SupplyTests(unittest.TestCase):
         proto, workers, job = network([("honest",)] * 3 + [("shortcut",), ("honest", "false_accuser")],
                                       replication_rate=0.5)
         chain = proto.chain
+        # Coins at a recipient no key has could reach the ledger only in blocks before version 7
+        # (ledger.CANONICAL_VERSION); old chains still hold them, so the supply must count them.
+        unruled = mock.patch.object(ledger, "CANONICAL_VERSION", ledger.VERSION + 1)
+        unruled.start()
+        self.addCleanup(unruled.stop)
         req = KeyPair.generate(b"req")
         friend = KeyPair.generate(b"friend")
         self.check(chain.state, 0)

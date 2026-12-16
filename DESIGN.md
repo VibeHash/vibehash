@@ -1214,11 +1214,6 @@ Being explicit about what this is and isn't:
   is checked one cell (one shard over one segment) at a time, so no worker,
   checker or arbitrating node ever runs the whole model. That document has
   the design, and `shards.py` a tested prototype of its core.
-- **Recipients no key holds.** The ledger credits a transfer to any
-  recipient that starts `vibe1`, though only the canonical form can ever be
-  spent (§10, "Addresses"). Clients check addresses' checksums and nodes
-  refuse other spellings by relay policy, but a block holding one still
-  validates: a block version should make it a rule.
 - **Security review.** None of this has been audited. Don't put real value
   on it, and get legal advice before issuing a token anyone can buy.
 
@@ -1533,11 +1528,12 @@ mints).
   capitals and any length included, and credits that exact string. No key's
   `address_of` makes anything but the canonical form, so coins sent to any
   other spelling, a checksummed address included, can never be spent.
-  Changing that is a block rule, which changes which blocks are valid, so for
-  now it's relay policy: `_relayable` refuses a transfer whose recipient isn't
-  canonical, and a node neither takes one into its mempool nor builds a block
-  with one. A block holding one, from a node without the policy, still
-  validates. The next block version should make it a rule.
+  Nodes refuse such a transfer by relay policy (`_relayable`), so none enters
+  a mempool or a block an honest leader builds. From block version 7
+  (`ledger.CANONICAL_VERSION`) it is a rule too: a block holding one is
+  invalid. Blocks of older versions keep their meaning, so coins an old block
+  sent to such a spelling stay there, and `/supply` counts them as
+  unspendable.
 - **bech32m instead**, for a fresh mainnet genesis: its checksum catches
   every typo of up to four characters, not 99.9% of one-character ones. It
   would change the canonical form itself (`vibe` as the human-readable part,
@@ -1622,6 +1618,10 @@ chain. A node answers a worker's `register` from a release below its
 `min_client` with a 400 naming the upgrade. It's a nudge, not a rule: a
 client that names no version is taken as before, and anyone can send any
 User-Agent. Validators agreeing on an upgrade is still to do (§9).
+
+Version 7 makes a transfer to a recipient no key can make invalid (`ledger.CANONICAL_VERSION`; §10, "Addresses and
+their checksum"). Nodes already refused such a transfer by relay policy, so an honest leader's blocks are the same either
+way; the rule stops a leader that skips the policy. Fine-tune rounds are checked as in version 6.
 
 Version 6 comes with fine-tune check rule 4 (§8, "Rule 4: a fast trainer"): a node from before would refuse a rule-4
 round, and couldn't settle a game whose defender anchored a segment, so it refuses the block instead, and its workers
