@@ -14,7 +14,7 @@ dependencies = ["numpy>=1.26", "cryptography>=42", "PySocks>=1.7.1"]
 # Posting a fine-tune reads chats with the model's own tokenizer and chat template. Workers don't need these; they
 # need PyTorch, whose right build `vibehash install-gpu` picks for the GPU.
 # The app's window (window.py) is the system's web view through pywebview; the downloadable launcher installs this extra.
-optional-dependencies = {finetune = ["tokenizers>=0.15", "jinja2>=3.1"], app = ["pywebview>=6.2", "keyring>=25"]}
+optional-dependencies = {finetune = ["tokenizers>=0.15,<1", "jinja2>=3.1"], app = ["pywebview>=6.2", "keyring>=25"]}
 keywords = ["proof-of-useful-work", "distributed-training", "cryptocurrency", "testnet"]
 classifiers = [
     "Development Status :: 3 - Alpha",
