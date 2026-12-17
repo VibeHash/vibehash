@@ -435,6 +435,15 @@ class ChatTests(unittest.TestCase):
                                                     initial_alphabet=pre_tokenizers.ByteLevel.alphabet()))
         return ft.ChatTokenizer(tok.to_str().encode(), {"eos_token": "<|im_end|>"}, template)
 
+    def test_tokenizers_1_is_refused_with_what_to_install(self):
+        """The package's 1.0 has no encode or token_to_id: data would fail to prepare with an AttributeError."""
+        from unittest import mock
+
+        import tokenizers
+        with mock.patch.object(tokenizers, "__version__", "1.0.0"):
+            with self.assertRaisesRegex(ft.DataError, r'tokenizers<1'):
+                ft.load_tokenizer(b"{}")
+
     def test_only_the_replies_and_their_end_are_learned(self):
         t = self.tokenizer()
         chat = [{"role": "system", "content": "be nice"}, {"role": "user", "content": "hello there"},

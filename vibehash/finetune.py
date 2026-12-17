@@ -1071,17 +1071,29 @@ def _token_text(v) -> str | None:
     return v if isinstance(v, str) else None
 
 
+def load_tokenizer(tokenizer_json: bytes):
+    """A `tokenizers.Tokenizer` from a model's tokenizer.json. The package's 1.0 rewrote that class: it has no
+    `encode`, `token_to_id` or `get_added_tokens_decoder` any more, so every fine-tune's data failed to prepare with an
+    AttributeError. pyproject.toml asks for a version below 1.0; this says what to do when an older install has 1.0."""
+    try:
+        import tokenizers
+        from tokenizers import Tokenizer
+    except ImportError:
+        raise DataError("fine-tuning needs the `tokenizers` and `jinja2` packages: "
+                        "pip install \"vibehash[finetune]\"") from None
+    major = str(getattr(tokenizers, "__version__", "0")).split(".")[0]
+    if not major.isdigit() or int(major) >= 1:
+        raise DataError(f"fine-tuning needs the `tokenizers` package below 1.0, and {tokenizers.__version__} is "
+                        "installed: pip install \"tokenizers<1\"")
+    return Tokenizer.from_str(tokenizer_json.decode("utf-8"))
+
+
 class ChatTokenizer:
     """A model's own tokenizer (tokenizer.json, through the `tokenizers` package) and chat template (Jinja, rendered
     as transformers renders it), from the files its manifest pins."""
 
     def __init__(self, tokenizer_json: bytes, tokenizer_config: dict, template: str | None):
-        try:
-            from tokenizers import Tokenizer
-        except ImportError:
-            raise DataError("fine-tuning needs the `tokenizers` and `jinja2` packages: "
-                            "pip install \"vibehash[finetune]\"") from None
-        self.tok = Tokenizer.from_str(tokenizer_json.decode("utf-8"))
+        self.tok = load_tokenizer(tokenizer_json)
         self.config = tokenizer_config
         if template is None:
             template = tokenizer_config.get("chat_template")
