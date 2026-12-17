@@ -2,6 +2,8 @@
 no starting coins can still mine. Rounds through the same Coordinator a node runs (protocol.py), replayed from their
 records as validators and `chain verify` do."""
 
+import copy
+import json
 import unittest
 
 from vibehash import economics as econ
@@ -103,6 +105,63 @@ class MiningTests(unittest.TestCase):
         self.assertEqual(jobs[-1], "starter")
         self.assertEqual(proto.chain.state.escrow["paid"], 0)
         s = proto.chain.state
+        self.assertEqual(s.total_supply(), s.expected_supply())
+        replayed(self, proto)
+
+
+try:
+    import torch  # noqa: F401
+except ImportError:  # a fine-tune needs PyTorch
+    torch = None
+
+
+@unittest.skipIf(torch is None, "needs PyTorch")
+class FineTuneStarterTests(unittest.TestCase):
+    """A fine-tune as a starter job, as a mainnet whose business is fine-tunes would start: no starting coins, one
+    validator, newcomers. A fine-tune's units are trained and checked by staked workers only (coordinator.FINETUNE_QUORUM),
+    and coins come only from rounds, so a fine-tune can't be the only starter job: newcomers earn their stake on one
+    the node can check itself (an MLP's), then the fine-tune's rounds pay too."""
+
+    def test_newcomers_earn_in_on_one_starter_job_then_mine_the_fine_tune(self):
+        from tests.finetune_fixtures import TinyModel
+        from tests.test_finetune import job_of, tmpdir
+        from vibehash.blobs import file_sha256
+        from vibehash.tasks import load_dataset
+
+        d = tmpdir(self)
+        tiny = TinyModel(d).use(self)
+        path = tiny.dataset().save(d / "data.npz")
+        sha = file_sha256(path)
+        job = job_of(tiny.spec(), data_source={"kind": "tokens", "sha256": sha}, units_per_round=6, lr=1e-2,
+                     memory_mb=2048, budget=0, fee_per_round=0)
+        job.job_id, job.requester = "starter-ft", SYSTEM
+        ft_spec = canonical(json.loads(job.spec_json())).decode()
+        hw = HardwareProfile("gpu", 1e12, 16384, 1.0)
+        workers = [Worker(f"n{i}", KeyPair.generate(f"ft newcomer {i}".encode()), hw, "honest", "honest", fp_noise=0)
+                   for i in range(3)]
+
+        job.attach_data(load_dataset(path), sha)
+        alone = network(workers, starters=[ft_spec])
+        alone.coord.add_job(job)
+        for _ in range(3):  # nobody has stake, and nobody can earn it here
+            rep = alone.run_round()
+            self.assertEqual((rep.block.summary.job_id, rep.block.summary.pays_for_work), ("starter-ft", False))
+        self.assertEqual(alone.chain.state.minted, 0)
+
+        proto = network(workers, starters=[spec("starter-mlp"), ft_spec])
+        proto.coord.add_job(job)
+        paid = []
+        for _ in range(40):
+            rep = proto.run_round()
+            paid.append((rep.block.summary.job_id, rep.block.summary.pays_for_work))
+            if ("starter-ft", True) in paid[-2:] and len(paid) >= 4:
+                break
+        self.assertIn(("starter-ft", True), paid, paid)
+        first_ft = paid.index(("starter-ft", True))
+        self.assertTrue(all(ok for j, ok in paid[:first_ft] if j == "starter-mlp"), "the MLP rounds paid newcomers")
+        s = proto.chain.state
+        self.assertGreaterEqual(sum(s.staked(w.address) for w in workers), 2)
+        self.assertEqual((s.escrow["starter-mlp"], s.escrow["starter-ft"]), (STARTER_ESCROW, STARTER_ESCROW))
         self.assertEqual(s.total_supply(), s.expected_supply())
         replayed(self, proto)
 

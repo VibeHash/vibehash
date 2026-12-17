@@ -515,6 +515,6 @@ version appears.
   (DESIGN.md §10, "Still open").
 - **No multisig or hardware wallet support.** A wallet file is one Ed25519
   key (scrypt and AES-256-GCM, `wallet.py`).
-- The ledger takes transfers to non-canonical recipients in blocks from
-  nodes without today's relay policy; making it a block rule waits for a
-  block version.
+- Blocks before version 7 may hold transfers to non-canonical recipients,
+  from nodes without today's relay policy; from version 7 such a block is
+  invalid (DESIGN.md, "Block versions").

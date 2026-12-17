@@ -74,16 +74,31 @@ class GenesisCheckTests(unittest.TestCase):
     def test_bootstrap_stake_is_not_a_premine(self):
         self.assertEqual(self.status(mainnet(), "premine"), {"ok"})
 
-    def test_one_validator_or_one_with_a_third_of_the_vote_fails(self):
+    def test_one_validator_or_one_with_a_third_of_the_vote_is_a_choice_and_none_fails(self):
+        """A chain may start with one validator and add more by `validator join` (the owner's choice for the first
+        mainnet, 2026-12-14), so too few is a warning, said plainly; a genesis with none fails, since then any staked
+        node seals blocks alone."""
         one = {addr(1): "https://v1.example.org:8545"}
-        self.assertEqual(self.status(mainnet(validators=one, bootstrap={addr(1): 10 * V}), "validators"), {"fail"})
+        g = mainnet(validators=one, bootstrap={addr(1): 10 * V})
+        self.assertEqual(self.status(g, "validators"), {"warn"})
+        self.assertFalse(gc.failed(gc.check(g)))
+        [f] = by_title(gc.check(g))["validators"]
+        self.assertIn("halts the chain", f.detail)
         three = {addr(i): f"https://v{i}.example.org:8545" for i in range(1, 4)}
         g = mainnet(validators=three, bootstrap={a: 10 * V for a in three})
-        self.assertEqual(self.status(g, "validators"), {"fail"})  # three equal: one offline halts it
+        self.assertEqual(self.status(g, "validators"), {"warn"})  # three equal: one offline halts it
         g = mainnet(bootstrap={addr(1): 40 * V, addr(2): 10 * V, addr(3): 10 * V, addr(4): 10 * V})
-        self.assertEqual(self.status(g, "validators"), {"fail"})  # 4 of 7 parts: it alone can stop the chain
+        self.assertEqual(self.status(g, "validators"), {"warn"})  # 4 of 7 parts: it alone can stop the chain
         g = mainnet(validators={}, bootstrap={})
         self.assertEqual(self.status(g, "validators"), {"fail"})
+
+    def test_an_address_no_key_has_fails(self):
+        from vibehash.crypto import checksummed
+        for field, value in (("allocations", V), ("stakes", 10 * V)):
+            for bad in (checksummed(addr(9)), addr(9).upper(), addr(9) + "0"):
+                with self.subTest(field=field, bad=bad):
+                    self.assertEqual(self.status(mainnet(**{field: {bad: value}}), "addresses"), {"fail"})
+        self.assertEqual(self.status(mainnet(), "addresses"), set())
 
     def test_the_first_job(self):
         # No coins and no starter job: nobody can post a job, so nothing is ever mined.
@@ -94,6 +109,24 @@ class GenesisCheckTests(unittest.TestCase):
         self.assertEqual(self.status(mainnet(starter_jobs=[on_a_file]), "first job"), {"ok", "warn"})
         # The starter job's 1 syn of budget isn't a premine.
         self.assertEqual(self.status(mainnet(), "premine"), {"ok"})
+
+    def test_a_fine_tune_alone_cant_be_the_first_job(self):
+        """Only staked workers train and check a fine-tune (coordinator.FINETUNE_QUORUM), so with no coins at the start
+        a fine-tune starter job needs one beside it that newcomers can earn their stake on
+        (tests/test_starter_jobs.py, FineTuneStarterTests, runs both)."""
+        from vibehash.ledger import SYSTEM
+        from tests.test_finetune import job_of
+
+        job = job_of(data_source={"kind": "tokens", "sha256": "ab" * 32}, budget=0, fee_per_round=0)
+        job.job_id, job.requester = "starter-ft", SYSTEM
+        ft = json.loads(job.spec_json())
+        found = by_title(gc.check(mainnet(starter_jobs=[ft])))["first job"]
+        self.assertEqual(sorted(f.status for f in found), ["fail", "warn"])  # (the warning: its dataset)
+        self.assertIn("newcomers can earn their stake on", next(f.detail for f in found if f.status == "fail"))
+        self.assertEqual(self.status(mainnet(starter_jobs=[starter(), ft]), "first job"), {"ok", "warn"})
+        self.assertEqual(self.status(mainnet(starter_jobs=[ft], allocations={addr(9): V}), "first job"), {"info", "warn"})
+        two = {addr(7): 10 * V, addr(8): 10 * V}  # two workers with stake: a holder and a checker, from round one
+        self.assertEqual(self.status(mainnet(starter_jobs=[ft], stakes=two), "first job"), {"ok", "warn"})
 
     def test_tolerates(self):
         self.assertEqual(gc.tolerates([1, 1, 1, 1]), 1)

@@ -1205,9 +1205,10 @@ class AddressTests(unittest.TestCase):
                 api.send_tx(CAROL, "transfer", one_digit_off(crypto.checksummed(DAVE.address)), VIBE)
 
     def test_nodes_relay_transfers_only_to_canonical_addresses(self):
-        """The ledger credits any recipient that starts vibe1 (ledger._apply_user_tx), a spelling no key's address_of
-        makes included, so those coins could never be spent. Nodes refuse such transfers by policy (_relayable); a
-        block holding one still validates, as it always did: making it a rule waits for a block version."""
+        """Before block version 7 the ledger credited any recipient that starts vibe1 (ledger._apply_user_tx), a
+        spelling no key's address_of makes included, so those coins could never be spent. Nodes refuse such transfers by
+        policy (_relayable), and a version 6 block holding one still validates, as it did then
+        (tests/test_rules_v7.py has the rule)."""
         chain = Chain({ALICE.address: 100 * VIBE}, stakes={BOB.address: 10 * VIBE})
         def tx(to):
             return Tx.signed(ALICE, "transfer", to, VIBE, chain.next_nonce(ALICE.address), "", chain.chain_id)
@@ -1217,7 +1218,7 @@ class AddressTests(unittest.TestCase):
             with self.subTest(to=to), self.assertRaisesRegex(InvalidBlock, "recipient"):
                 chain.check_tx(tx(to), [])
         lost = crypto.checksummed(CAROL.address)
-        block, dropped = chain.build_block(None, [tx(lost)], 1)  # a node without the policy built it
+        block, dropped = chain.build_block(None, [tx(lost)], 1, version=6)  # a node without the policy built it
         self.assertEqual(dropped, [])
         block.sign(BOB)
         chain.append(block)

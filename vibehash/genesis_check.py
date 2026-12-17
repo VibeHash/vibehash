@@ -1,12 +1,14 @@
 """`vibehash genesis check FILE`: a genesis file held against what a network meant to carry value needs.
 
 The list is HANDOFF.md's mainnet checklist ("Before VIBE is a real, listed currency") and DESIGN §9, in the parts a
-genesis file decides. A chain can't change these later: there's no upgrade process for the genesis, so a network
-started with one validator or a testnet's chain id keeps them. Anyone can run the check on a proposed
-genesis before agreeing to validate it; nothing here needs a node or a wallet.
+genesis file decides. A chain can't change most of these later: there's no upgrade process for the genesis, so a
+network started with a testnet's chain id, a premine or no way to mine keeps it. (Validators are the exception: more
+can join by `vibehash validator join`.) Anyone can run the check on a proposed genesis before agreeing to validate it;
+nothing here needs a node or a wallet.
 
-Each finding is "ok", "warn" (a choice to make on purpose: a premine, say), "fail" (a network launched with it
-can be halted, taken over or confused with a testnet by one party) or "info". The command exits 1 if anything fails.
+Each finding is "ok", "warn" (a choice to make on purpose: a premine, say, or fewer validators than it takes for the
+chain to survive one going offline), "fail" (a network launched with it can't mine, loses coins, or is confused with a
+testnet) or "info". The command exits 1 if anything fails.
 
 Voting: a block is final once validators holding more than two thirds of the voting stake sign it (consensus.py), so
 validators holding a third or more can stop the chain by going offline, and more than two thirds can finalise blocks
@@ -23,7 +25,8 @@ from urllib.parse import urlsplit
 
 from . import economics as econ
 from . import mnemonic, tls
-from .crypto import checksummed
+from .coordinator import FINETUNE_QUORUM
+from .crypto import checksummed, is_canonical_address
 from .ledger import Chain
 from .tasks import SYN_PER_VIBE
 
@@ -76,6 +79,14 @@ def check(genesis: dict) -> list[Finding]:
         return [Finding("fail", "genesis", f"the ledger refuses it: {e}")]
     s = chain.state
 
+    # Addresses. The ledger keys balances by the exact string, and no key's address_of makes anything but the canonical
+    # form, so coins or a vote given to another spelling (a checksummed address, say) are nobody's, for good.
+    for field in ("allocations", "stakes", "bootstrap", "validators"):
+        for a in sorted(genesis.get(field) or {}):
+            if not is_canonical_address(a):
+                add("fail", "addresses", f"{field} names {a!r}, which no key's address is (vibe1 and 36 hex digits in "
+                                         "small letters): `genesis create` writes them that way")
+
     # The network's name. Transactions name the chain id they're signed for (not the genesis hash), so a network
     # reusing a test network's id would accept that network's signed transactions.
     cid = genesis["chain_id"]
@@ -116,9 +127,26 @@ def check(genesis: dict) -> list[Finding]:
     # The first job. A job needs at least 1 syn of budget, and coins are only made by jobs' rounds: with no coins at the
     # start and no starter job (ledger.GENESIS_JOB), nobody could post one and nothing would ever be mined.
     starters = sorted(j for j, owner in s.job_owner.items() if owner == "system")
+    # A fine-tune's units are trained and checked by staked workers only (coordinator.FINETUNE_QUORUM), and nobody can
+    # earn stake on one. So if every starter job is a fine-tune and the genesis gives too few workers a stake, no
+    # round ever pays and no coin is ever made, unless someone holds coins to stake. Validators aren't counted: their
+    # stake is there to vote, and a validator's node doesn't train.
+    given = set(genesis.get("stakes") or {}) | set(genesis.get("bootstrap") or {})
+    stakers = sum(1 for a in given - set(s.validators) if s.staked(a))
+    stuck = bool(starters) and all(s.job(j).finetune for j in starters) and stakers < FINETUNE_QUORUM
     if starters:
-        add("ok", "first job", f"starter job{'s' if len(starters) > 1 else ''} {', '.join(starters)}: owned by nobody, "
-                               "paying miners new coins from the first round, in rounds no paid job wants")
+        if stuck and not alloc:
+            add("fail", "first job", f"every starter job is a fine-tune, which only staked workers train and check (it "
+                                     f"needs {FINETUNE_QUORUM}), and {stakers} worker{'s' if stakers != 1 else ''} "
+                                     "start with stake (validators aside), so no round would ever pay: add a starter "
+                                     "job newcomers can earn their stake on, such as an MLP (`vibehash job template`), "
+                                     "next to it")
+        elif stuck:
+            add("info", "first job", "every starter job is a fine-tune, which only staked workers run: its rounds wait "
+                                     "until holders of the starting coins stake them")
+        else:
+            add("ok", "first job", f"starter job{'s' if len(starters) > 1 else ''} {', '.join(starters)}: owned by "
+                                   "nobody, paying miners new coins from the first round, in rounds no paid job wants")
         for j in starters:
             src = s.job(j).data_source
             if src.get("kind") in ("npz", "tokens"):
@@ -147,8 +175,11 @@ def check(genesis: dict) -> list[Finding]:
                 f"holds {float(Fraction(top, total or 1) * 100):.3g}%; the chain keeps going with "
                 f"{n_off} of them offline")
         if len(voting) < MIN_VALIDATORS or n_off == 0 or 3 * top >= total:
-            add("fail", "validators", line + f". It needs at least {MIN_VALIDATORS}, none holding a third or more, "
-                                             "so no single one can halt it")
+            # A decision, not a defect: a chain can start with one validator and add more by `validator join`, since
+            # the set lives on chain. Until then that one can halt it or censor it, which every user should know.
+            add("warn", "validators", line + f". With fewer than {MIN_VALIDATORS}, or one holding a third or more, a "
+                                             "single validator going offline halts the chain, and it can censor the "
+                                             "rounds it leads; more can join later (`vibehash validator join`)")
         else:
             add("ok", "validators", line)
         hosts: dict[str, list[str]] = {}

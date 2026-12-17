@@ -34,7 +34,8 @@ class VersionTests(unittest.TestCase):
     def test_block_version_6_brings_rule_4(self):
         """A node from before would refuse a rule-4 round and couldn't referee an anchored game, so the block version
         moves with the rule: such a node refuses the block, and its workers are told to upgrade."""
-        self.assertEqual((ledger.VERSION, FINETUNE_CHECK, FINETUNE_FAST), (6, 4, 4))
+        self.assertEqual((FINETUNE_CHECK, FINETUNE_FAST), (4, 4))
+        self.assertGreaterEqual(ledger.VERSION, 6)  # (version 7 followed, with no change to the checks)
         self.assertGreater(CHECK_SLACK, 1, "a checker rejects only what the referee, at the plain bounds, also would")
 
 

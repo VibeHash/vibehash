@@ -44,6 +44,59 @@ still receive the training data and the checkpoints, so it doesn't make a job's 
 The node's files are in `/var/lib/vibehash`; its settings and secrets are in `/etc/vibehash/env`.
 Read the log with `journalctl -u vibehash-node -f`.
 
+## Launch a mainnet
+
+A mainnet is a new chain from a new genesis. The test network's coins stay test coins. The genesis is the one part
+nobody can change later: rule numbers (validator stake, delays, check bounds) can change with a block version, but the
+chain id, the issuance schedule, the starting coins and the starter jobs are fixed at block one.
+
+### What the owner decides first
+
+| Decision | Where it goes | Notes |
+|---|---|---|
+| Chain id | `--chain-id` | Not `vibehash-public-1` and nothing with "test" or "local" in it. Transactions name the chain id, so a reused one would accept another network's transactions. |
+| Issuance | `--economics mainnet` | 3.125 VIBE per round that pays for work, halving every 3,320,000 such rounds, 21M cap. Other numbers are a code change in `economics.py`. |
+| Starting coins | `--fund`, `--stake` | None keeps "nobody controls it" and the legal position simplest. `genesis check` warns on any. |
+| Starter jobs | `--starter-job` | See below. |
+| Validators | the server's own wallet | One is allowed, and `genesis check` warns. One validator can halt the chain by going offline and can censor the rounds it leads. Others join later with `vibehash validator join` and 100 VIBE staked. |
+| Recovery-word coin type | `mnemonic.PATH` | Wallets use SLIP-0044 coin type 1 ("testnet, all coins"), so the same words give the same key on every network. A coin type of its own is a public registration. The wallet code has one path for every network today, so changing it also changes what old testnet words restore to. |
+| Legal review | outside the repository | Before VIBE has a price: no founder sales, no exchange run by the project, terms and a privacy notice. |
+
+### Starter jobs
+
+With no starting coins, every coin comes from rounds, and a round needs a job. A starter job is a job in the genesis
+that nobody owns and that pays only new coins, in rounds no paid job wants.
+
+A fine-tune can't be the only starter job. Its units are trained and checked by staked workers only
+(`coordinator.FINETUNE_QUORUM`, 2), and newcomers can't earn stake on it, so no round would ever pay. `genesis check`
+fails that genesis. Put a small MLP starter job (`vibehash job template`) beside it. The node checks the MLP's work
+itself, so newcomers earn their first 5 VIBE of stake there, and then the fine-tune's rounds pay too.
+`tests/test_starter_jobs.py` (`FineTuneStarterTests`) runs exactly that. With three newcomers and the mainnet
+schedule, the fine-tune paid from round 14; the six fine-tune rounds before it trained nothing. Starter jobs take turns
+for good, so every other round stays on the MLP even after workers hold stake.
+
+A starter job trained on an uploaded dataset needs that file on every validator before its first round:
+`setup-node.sh --dataset FILE.npz` puts it in the node's store.
+
+### Steps
+
+1. Release the code the chain starts with (`Publish a release`, below). The genesis is applied by whatever release
+   each node runs, so every node starts on that release or a later one.
+2. Write the starter job files (`vibehash job template --id starter-mlp --out starter-mlp.json`, and the fine-tune's spec) and the
+   fine-tune's dataset.
+3. Try the genesis on your own computer first, with any address as the validator:
+   `vibehash genesis create --chain-id ID --economics mainnet --validator ADDR=https://HOST --bootstrap ADDR=10
+   --starter-job starter-mlp.json --starter-job starter-ft.json --out genesis.json`, then
+   `vibehash genesis check genesis.json`. Fix every FAIL. Read every warning and decide it on purpose.
+4. On a fresh server (not the test network's, so neither shares a disk, a wallet or a port):
+   `sudo bash deploy/setup-node.sh --domain DOMAIN --chain-id ID --starter-job starter-mlp.json
+   --starter-job starter-ft.json --dataset starter-ft.npz`. It makes the node's wallet, writes the genesis with that
+   wallet as the one validator, and prints `genesis check` on it.
+5. Publish the genesis hash (`/status` `genesis_hash`) on the website and in `README.md`, so followers and workers can
+   check that they joined the right chain.
+6. A second server follows with `setup-node.sh --follow https://DOMAIN --genesis-hash HEX`, and becomes a validator
+   only by staking and `vibehash validator join`.
+
 ## Back up and restore
 
 The script installs `deploy/backup.sh` with a daily timer (`vibehash-backup.timer`) and

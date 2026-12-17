@@ -24,6 +24,17 @@
 #   sudo bash setup-node.sh --name staging --domain staging.example.org --port 8443 --chain-id example-staging-1 \
 #     --stake vibe1...=10 --fund vibe1...=10000
 #
+# A network meant to carry value starts from a genesis made on purpose (docs/OPERATIONS.md, "Launch a mainnet"):
+#
+#   sudo bash setup-node.sh --domain node.example.org --chain-id example-1 \
+#     --starter-job starter-mlp.json --starter-job starter-ft.json --dataset starter-ft.npz
+#
+# --starter-job SPEC.json (any number) puts a job in the genesis that nobody owns, paying miners new coins in rounds no
+# paid job wants (`vibehash job template` writes one); it only counts when the genesis is made, as --fund does.
+# --dataset FILE.npz (any number) adds a dataset to the node's store, as a starter job trained on an uploaded dataset
+# needs before its first round; the store keeps it, so later runs needn't repeat it. A new genesis is then held against
+# what a network meant to carry value needs (`vibehash genesis check`), and what it finds is printed.
+#
 # --name NAME keeps it in /var/lib/vibehash-NAME and /etc/vibehash-NAME, run by the service vibehash-node-NAME.
 # --stake gives a wallet stake from the start (a fine-tune's work is checked only by staked workers, so newcomers can
 # earn theirs only once someone is staked). It, like --fund, only counts when the genesis is made, the first time.
@@ -59,7 +70,7 @@
 set -euo pipefail
 
 DOMAIN="" EMAIL="" FUND="" CHAIN_ID="vibehash-public-1" ECONOMICS="mainnet" NAME="" PORT=443 TOR="" STAKES=() TRUST_DNS=""
-FOLLOW="" GENESIS_HASH="" SHAPES="" MODEL_ACCESS=""  # SHAPES: an option that only shapes a new genesis was given
+FOLLOW="" GENESIS_HASH="" SHAPES="" MODEL_ACCESS="" STARTERS=() DATASETS=()  # SHAPES: an option that only shapes a new genesis was given
 while [ $# -gt 0 ]; do
   case "$1" in
     --domain) DOMAIN="$2"; shift 2 ;;
@@ -75,6 +86,8 @@ while [ $# -gt 0 ]; do
     --follow) FOLLOW="${2%/}"; shift 2 ;;
     --genesis-hash) GENESIS_HASH="$2"; shift 2 ;;
     --model-access) MODEL_ACCESS="$2"; shift 2 ;;
+    --starter-job) STARTERS+=("$2"); SHAPES=1; shift 2 ;;
+    --dataset) DATASETS+=("$2"); shift 2 ;;
     *) echo "unknown option: $1"; exit 1 ;;
   esac
 done
@@ -82,6 +95,7 @@ if [ -z "$DOMAIN" ]; then
   echo "usage: bash setup-node.sh --domain node.example.org [--fund vibe1...=VIBE] [--email you@example.org]"
   echo "       [--name NAME --port PORT --chain-id ID] [--stake vibe1...=VIBE] [--enable-tor] [--trust-proxy-dns]"
   echo "       [--follow https://a-node-of-the-network --genesis-hash HEX] [--model-access public|owner]"
+  echo "       [--starter-job SPEC.json] [--dataset FILE.npz]"
   exit 1
 fi
 [[ -z "$MODEL_ACCESS" || "$MODEL_ACCESS" =~ ^(public|owner)$ ]] || { echo "--model-access takes public or owner"; exit 1; }
@@ -89,13 +103,17 @@ fi
 [[ "$PORT" =~ ^[0-9]+$ ]] && [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] || { echo "--port takes a port number"; exit 1; }
 if [ -n "$FOLLOW" ]; then
   [[ "$FOLLOW" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || { echo "--follow takes a node's address, such as https://node.example.org"; exit 1; }
-  [ -z "$SHAPES" ] || { echo "--fund, --stake, --economics and --chain-id make a new network: not with --follow"; exit 1; }
+  [ -z "$SHAPES" ] || { echo "--fund, --stake, --economics, --chain-id and --starter-job make a new network: not with --follow"; exit 1; }
   [ -z "$GENESIS_HASH" ] || [[ "$GENESIS_HASH" =~ ^[0-9a-f]{64}$ ]] || { echo "--genesis-hash takes 64 hex digits"; exit 1; }
 elif [ -n "$GENESIS_HASH" ]; then
   echo "--genesis-hash goes with --follow"; exit 1
 elif [ -n "$NAME" ] && [ "$CHAIN_ID" = "vibehash-public-1" ]; then
   echo "a named node runs its own network: give it its own --chain-id (vibehash-public-1 is the main node's)"; exit 1
 fi
+for f in "${STARTERS[@]}" "${DATASETS[@]}"; do
+  [ -f "$f" ] || { echo "$f isn't a file"; exit 1; }
+  [[ "$(basename "$f")" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "$f: name it with letters, digits, dots, dashes and underscores only"; exit 1; }
+done
 [ "$(id -u)" = 0 ] || { echo "run it as root"; exit 1; }
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 SHARED=(backup.sh healthcheck.sh alert.sh)
@@ -207,11 +225,27 @@ elif [ ! -f "$GENESIS" ]; then
         --bootstrap "$ADDRESS=10" --validator "$ADDRESS=$URL")
   [ -n "$FUND" ] && args+=(--alloc "$FUND")
   for s in "${STAKES[@]}"; do args+=(--stake "$s"); done
+  install -d -m 750 -o vibehash -g vibehash "$DATA/starter-jobs"
+  for f in "${STARTERS[@]}"; do
+    install -m 640 -o vibehash -g vibehash "$f" "$DATA/starter-jobs/$(basename "$f")"
+    args+=(--starter-job "$DATA/starter-jobs/$(basename "$f")")
+  done
   as_node "$VH" "${args[@]}"
+  say "Holding the genesis against what a network meant to carry value needs"
+  as_node "$VH" genesis check "$GENESIS" || echo "(a test network fails some of these on purpose)"
+elif [ ${#STARTERS[@]} -gt 0 ]; then
+  echo "--starter-job only counts when the genesis is made, and $GENESIS already exists: it's left as it is"
 fi
 
 NODE_ARGS=""
 [ -z "$FOLLOW" ] || NODE_ARGS="--peer $FOLLOW"  # where it syncs from (the validators it finds on chain as well)
+if [ ${#DATASETS[@]} -gt 0 ]; then  # the node copies each into its store at start, and keeps it there for good
+  install -d -m 750 -o vibehash -g vibehash "$DATA/datasets-in"
+  for f in "${DATASETS[@]}"; do
+    install -m 640 -o vibehash -g vibehash "$f" "$DATA/datasets-in/$(basename "$f")"
+    NODE_ARGS="$NODE_ARGS --dataset $DATA/datasets-in/$(basename "$f")"
+  done
+fi
 
 say "Opening the firewall for HTTP (certificate renewals) and HTTPS"
 # SSH is opened to everyone only the first time, while the firewall is still off, so this run can't lock you out.
