@@ -127,6 +127,11 @@ What isn't done yet:
 - Nobody has measured a fine-tune of the real Laya on a test network
   against Laya's own single-GPU recipe yet.
 
+A job's training rows go to every worker, so a customer's own data can't
+be trained on the public network. The plan for training on synthetic rows
+in public and testing on the customer's rows in private is
+docs/PRIVATE-TEST-FINETUNES.md.
+
 ## Principles
 
 1. **One command on each side.** A fine-tune is one `train` command, and a
