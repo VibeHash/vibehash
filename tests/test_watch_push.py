@@ -1,5 +1,8 @@
 """deploy/watch-push (vibehash.org/watch's alerts Worker): its own tests, in Node, against a real SQLite database.
 Skipped where there's no Node 22.5 or later (node:sqlite)."""
+from __future__ import annotations
+
+import json
 import shutil
 import subprocess
 import unittest
@@ -30,3 +33,22 @@ class WatchPushTests(unittest.TestCase):
         self.assertIn('"pattern": "watch-api.vibehash.org"', config)
         for text in (page, sw):
             self.assertIn('"https://watch-api.vibehash.org"', text)
+
+    def test_wrangler_is_pinned(self):
+        """A deploy runs on a computer signed in to the Cloudflare account with vibehash.org's DNS, so it must install
+        the one wrangler release the lockfile names, checked by hash, and never fetch whatever npm has newest."""
+        spec = json.loads((HERE / "package.json").read_text(encoding="utf-8"))
+        version = spec["devDependencies"]["wrangler"]
+        self.assertRegex(version, r"^\d+\.\d+\.\d+$", "pin one exact release, not a range")
+        lock = json.loads((HERE / "package-lock.json").read_text(encoding="utf-8"))
+        self.assertEqual(lock["packages"][""]["devDependencies"]["wrangler"], version, "run npm install to sync the lock")
+        self.assertEqual(lock["packages"]["node_modules/wrangler"]["version"], version)
+        for name, entry in lock["packages"].items():
+            if not name or entry.get("link"):
+                continue
+            self.assertTrue(entry.get("integrity", "").startswith("sha512-"), f"{name} has no sha512 hash")
+            self.assertTrue(entry.get("resolved", "").startswith("https://registry.npmjs.org/"), f"{name}: not from npm")
+        for path in sorted(HERE.iterdir()):
+            if path.suffix in {".md", ".js", ".mjs", ".sql", ".jsonc"}:
+                self.assertFalse("npx wrangler" in path.read_text(encoding="utf-8"),
+                                 f"{path.name}: write npx --no -- wrangler, which refuses to download")

@@ -14,7 +14,7 @@
 // summed at most hourly. A phone with something new gets a push with no payload; its service worker then fetches the
 // text from /api/messages. So the Worker never encrypts a payload, and the push services never see what it says.
 //
-// Secrets (npx wrangler secret put NAME): VAPID_PRIVATE (the JWK keys.mjs prints), STATS_TOKEN, SALT (any long random
+// Secrets (npx --no -- wrangler secret put NAME): VAPID_PRIVATE (the JWK keys.mjs prints), STATS_TOKEN, SALT (any long random
 // string, for hashing callers' addresses in rate limits). Vars (wrangler.jsonc): VAPID_PUBLIC, VAPID_SUBJECT, NODE.
 
 const SYN = 100_000_000;

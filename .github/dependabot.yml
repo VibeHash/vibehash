@@ -1,6 +1,7 @@
-# Dependabot: a weekly look at the Python dependencies (pyproject.toml, agents/requirements-train.txt) and the
-# GitHub Actions the workflows use. Security fixes come as soon as an advisory is published, whatever the schedule.
-# Updates are grouped and the open PRs capped, so they never pile up (one PR at a time is the routine here).
+# Dependabot: a weekly look at the Python dependencies (pyproject.toml, agents/requirements-train.txt), the watch
+# alerts Worker's npm packages (deploy/watch-push) and the GitHub Actions the workflows use. Security fixes come as
+# soon as an advisory is published, whatever the schedule. Updates are grouped and the open PRs capped, so they
+# never pile up (one PR at a time is the routine here).
 # Python ranges are raised only when they must be (increase-if-necessary): a floor like torch>=2.6 isn't moved just
 # because a newer release exists, which would make people install a multi-GB build for nothing. A version a range
 # already allows needs no PR; a security fix still comes as soon as its advisory lands.
@@ -24,6 +25,20 @@ updates:
     versioning-strategy: increase-if-necessary
     groups:
       agents:
+        patterns: ["*"]
+
+  # The watch alerts Worker's wrangler, pinned exactly in package.json and package-lock.json. A release is proposed
+  # only once it is a week old (cooldown), since a hijacked npm release is usually pulled within days; a security fix
+  # still comes at once.
+  - package-ecosystem: npm
+    directory: /deploy/watch-push
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 1
+    cooldown:
+      default-days: 7
+    groups:
+      watch-push:
         patterns: ["*"]
 
   - package-ecosystem: github-actions

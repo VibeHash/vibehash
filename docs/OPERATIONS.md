@@ -41,6 +41,12 @@ The choice stays in `NODE_MODEL_ACCESS` in `/etc/vibehash/env`, so a later run w
 each node's own policy, so the weights stay closed only where every node of the network runs owner. Workers
 still receive the training data and the checkpoints, so it doesn't make a job's data private.
 
+A node behind Cloudflare's proxy can take only Cloudflare's connections: `--cloudflare-only` limits the web ports
+to Cloudflare's address ranges, and `--origin-pull-ca` makes the node ask the open internet for the client
+certificate only your zone sends (authenticated origin pulls, made by `vibehash tls origin-pull`). Turn it on in
+Cloudflare before giving the node the CA. Steps, order and undoing: `docs/book/nodes/public-node.md`, "Let only
+Cloudflare in".
+
 The node's files are in `/var/lib/vibehash`; its settings and secrets are in `/etc/vibehash/env`.
 Read the log with `journalctl -u vibehash-node -f`.
 
@@ -154,6 +160,10 @@ Secrets live in `/etc/vibehash/env` on the server. After changing one, restart t
   change-password command: rebuild the wallet from its recovery words with `vibehash wallet restore
   --out FILE`, which asks for the new password (the words stay offline), put the new value in the env
   file, restart, and take a fresh backup so the backup and the password match.
+
+- **Authenticated origin pulls** (behind Cloudflare, `--origin-pull-ca`): before the certificate expires, make a
+  new set with `vibehash tls origin-pull`, give the node the old and new CA in one file, upload the new certificate
+  and key to Cloudflare, then give the node the new CA alone. Keep the client key only in the password manager.
 
 After any rotation, check `journalctl -u vibehash-node -n 50` and the health check's `health.json`.
 

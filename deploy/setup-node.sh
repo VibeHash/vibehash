@@ -64,6 +64,19 @@
 # --trust-proxy-dns skips the check that the domain points at this server: for a domain behind a proxy whose answers
 # the check can't recognise (Cloudflare with "Always Use HTTPS" and more), when you know the record is right.
 #
+# Behind Cloudflare's proxy, two more options let only Cloudflare in (docs/book/nodes/public-node.md, "Cloudflare in
+# front"). --cloudflare-only lets only Cloudflare's address ranges reach ports 80, 443 and --port (cloudflare-only.sh,
+# refreshed weekly by vibehash-cloudflare.timer), so nobody who finds the server's address can skip Cloudflare. It is
+# the server's firewall, so it covers every node on it, and it is kept: a later run without the flag stays
+# Cloudflare-only while /etc/vibehash-cloudflare exists (cloudflare-only.sh --off undoes it). It refuses a domain that
+# points straight at this server, whose visitors it would all turn away.
+# --origin-pull-ca FILE gives the node the CA of Cloudflare's authenticated origin pulls (`vibehash tls origin-pull`
+# makes it), so it takes connections from the open internet only with the client certificate Cloudflare holds: that
+# shuts out a stranger's Cloudflare account pointed at this server too, which the firewall can't tell apart. Turn
+# zone-level authenticated origin pulls on in Cloudflare first, or the node turns every visitor away. The CA is kept in
+# /etc/vibehash/tls/origin-pull-ca.pem (/etc/vibehash-NAME/tls for a named node), so later runs keep it; delete it and
+# run this again to stop.
+#
 # The node's service restarts it after a crash, but not after it halted on a block it couldn't save (exit status 42:
 # a full disk, or a second node on its folder): starting again would only halt again every few seconds. Read the log
 # (journalctl -u vibehash-node), fix the cause, and start it with systemctl.
@@ -71,6 +84,7 @@ set -euo pipefail
 
 DOMAIN="" EMAIL="" FUND="" CHAIN_ID="vibehash-public-1" ECONOMICS="mainnet" NAME="" PORT=443 TOR="" STAKES=() TRUST_DNS=""
 FOLLOW="" GENESIS_HASH="" SHAPES="" MODEL_ACCESS="" STARTERS=() DATASETS=()  # SHAPES: an option that only shapes a new genesis was given
+CF_ONLY="" ORIGIN_CA=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --domain) DOMAIN="$2"; shift 2 ;;
@@ -88,6 +102,8 @@ while [ $# -gt 0 ]; do
     --model-access) MODEL_ACCESS="$2"; shift 2 ;;
     --starter-job) STARTERS+=("$2"); SHAPES=1; shift 2 ;;
     --dataset) DATASETS+=("$2"); shift 2 ;;
+    --cloudflare-only) CF_ONLY=1; shift ;;
+    --origin-pull-ca) ORIGIN_CA="$2"; shift 2 ;;
     *) echo "unknown option: $1"; exit 1 ;;
   esac
 done
@@ -95,7 +111,7 @@ if [ -z "$DOMAIN" ]; then
   echo "usage: bash setup-node.sh --domain node.example.org [--fund vibe1...=VIBE] [--email you@example.org]"
   echo "       [--name NAME --port PORT --chain-id ID] [--stake vibe1...=VIBE] [--enable-tor] [--trust-proxy-dns]"
   echo "       [--follow https://a-node-of-the-network --genesis-hash HEX] [--model-access public|owner]"
-  echo "       [--starter-job SPEC.json] [--dataset FILE.npz]"
+  echo "       [--starter-job SPEC.json] [--dataset FILE.npz] [--cloudflare-only] [--origin-pull-ca CA.pem]"
   exit 1
 fi
 [[ -z "$MODEL_ACCESS" || "$MODEL_ACCESS" =~ ^(public|owner)$ ]] || { echo "--model-access takes public or owner"; exit 1; }
@@ -114,11 +130,17 @@ for f in "${STARTERS[@]}" "${DATASETS[@]}"; do
   [ -f "$f" ] || { echo "$f isn't a file"; exit 1; }
   [[ "$(basename "$f")" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "$f: name it with letters, digits, dots, dashes and underscores only"; exit 1; }
 done
+if [ -n "$ORIGIN_CA" ]; then
+  [ -f "$ORIGIN_CA" ] && grep -q -- '-----BEGIN CERTIFICATE-----' "$ORIGIN_CA" \
+    || { echo "--origin-pull-ca takes the CA certificate \`vibehash tls origin-pull\` wrote (origin-pull-ca.pem)"; exit 1; }
+  ! grep -q 'PRIVATE KEY' "$ORIGIN_CA" || { echo "$ORIGIN_CA holds a private key: give the node the CA certificate alone"; exit 1; }
+fi
 [ "$(id -u)" = 0 ] || { echo "run it as root"; exit 1; }
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-SHARED=(backup.sh healthcheck.sh alert.sh)
+SHARED=(backup.sh healthcheck.sh alert.sh cloudflare-only.sh)
 UNITS=(vibehash-backup.service vibehash-backup.timer vibehash-backup.path vibehash-health.service vibehash-health.timer vibehash-alert@.service)
-for f in "${SHARED[@]}" "${UNITS[@]}"; do
+CF_UNITS=(vibehash-cloudflare.service vibehash-cloudflare.timer)  # the server's, not one node's: installed once, unnamed
+for f in "${SHARED[@]}" "${UNITS[@]}" "${CF_UNITS[@]}"; do
   [ -f "$HERE/$f" ] || { echo "$HERE/$f is missing: copy the whole deploy/ folder to the server (scp -r deploy root@SERVER:)"; exit 1; }
 done
 
@@ -126,11 +148,16 @@ SUFFIX=${NAME:+-$NAME}  # "" for the main node, whose folders and service keep t
 DATA=/var/lib/vibehash$SUFFIX ETC=/etc/vibehash$SUFFIX VENV=/opt/vibehash SERVICE=vibehash-node$SUFFIX
 VH="$VENV/bin/vibehash" WALLET="$DATA/node-wallet.json" GENESIS="$DATA/genesis.json"
 if [ "$PORT" = 443 ]; then URL="https://$DOMAIN"; else URL="https://$DOMAIN:$PORT"; fi
+CF_DIR=/etc/vibehash-cloudflare ORIGIN_KEPT=$ETC/tls/origin-pull-ca.pem
 say() { printf '\n== %s\n' "$*"; }
+if [ -z "$CF_ONLY" ] && [ -d "$CF_DIR" ]; then
+  CF_ONLY=1; echo "This server lets only Cloudflare reach its web ports ($CF_DIR): keeping that (cloudflare-only.sh --off undoes it)."
+fi
 as_node() { (cd "$DATA" && sudo -u vibehash --preserve-env=VIBEHASH_PASSWORD,VIBEHASH_HOME,HF_HOME "$@"); }
 
 say "Checking $DOMAIN points at this server"
 POINTS_AT=$(getent ahostsv4 "$DOMAIN" | awk 'NR == 1 { print $1 }' || true)
+BEHIND_CF=""
 if [ -n "$TRUST_DNS" ]; then
   echo "--trust-proxy-dns: not checking ($DOMAIN resolves to ${POINTS_AT:-nothing}). Its record must point at this server."
 elif ! hostname -I | tr ' ' '\n' | grep -qxF "${POINTS_AT:-none}"; then
@@ -140,12 +167,18 @@ elif ! hostname -I | tr ' ' '\n' | grep -qxF "${POINTS_AT:-none}"; then
   if { curl -fsS -m 10 "http://$DOMAIN/cdn-cgi/trace" 2>/dev/null || curl -fsS -m 10 "https://$DOMAIN/cdn-cgi/trace" 2>/dev/null; } \
        | grep -q '^fl='; then
     echo "$DOMAIN is behind Cloudflare's proxy ($POINTS_AT): going on. Its record must point at this server."
+    BEHIND_CF=1
   else
     echo "$DOMAIN points at ${POINTS_AT:-nothing}, not this server ($(hostname -I | awk '{ print $1 }'))."
     echo "Add an A record for it at your DNS provider, wait a few minutes, and run this again (or, behind a proxy"
     echo "whose record you know is right, add --trust-proxy-dns)."
     exit 1
   fi
+fi
+if [ -n "$CF_ONLY" ] && [ -z "$BEHIND_CF" ] && [ -z "$TRUST_DNS" ]; then
+  echo "Cloudflare-only: $DOMAIN points straight at this server, not at Cloudflare's proxy, so its visitors would all be"
+  echo "turned away. Turn the proxy on for its record (the orange cloud), or open the ports again: cloudflare-only.sh --off"
+  exit 1
 fi
 
 say "Installing packages"
@@ -161,6 +194,10 @@ id vibehash >/dev/null 2>&1 || useradd --system --home-dir /var/lib/vibehash --c
 "$VENV/bin/pip" install -q --upgrade pip
 "$VENV/bin/pip" install -q --upgrade --no-cache-dir vibehash
 "$VENV/bin/pip" show vibehash | grep '^Version'
+if [ -n "$ORIGIN_CA" ] || [ -f "$ORIGIN_KEPT" ]; then  # before the firewall and the service change: the node must know it
+  "$VH" node --help | grep -q -- --tls-client-ca || { echo "this Vibe Hash release has no --tls-client-ca yet, so the node"\
+" can't check Cloudflare's certificate: stopping with the node, its service and the firewall as they were"; exit 1; }
+fi
 
 # The wallet's password, made once and readable only by root and the node.
 install -d -m 750 -g vibehash "$ETC"
@@ -255,9 +292,13 @@ firewall=$(ufw status || true)  # read in full first: with pipefail, grep -q qui
 if ! grep -q '^Status: active' <<<"$firewall"; then
   ufw allow OpenSSH >/dev/null
 fi
-ufw allow 80/tcp >/dev/null
-ufw allow 443/tcp >/dev/null
-[ "$PORT" = 443 ] || ufw allow "$PORT/tcp" >/dev/null
+if [ -n "$CF_ONLY" ]; then
+  bash "$HERE/cloudflare-only.sh" "$PORT"  # ports 80 and 443, this node's and earlier ones': Cloudflare's ranges only
+else
+  ufw allow 80/tcp >/dev/null
+  ufw allow 443/tcp >/dev/null
+  [ "$PORT" = 443 ] || ufw allow "$PORT/tcp" >/dev/null
+fi
 ufw --force enable >/dev/null
 
 say "Getting an HTTPS certificate for $DOMAIN"
@@ -278,6 +319,10 @@ chmod 755 "$HOOK"
 if [ -n "$EMAIL" ]; then contact=(-m "$EMAIL"); else contact=(--register-unsafely-without-email); fi
 certbot certonly --standalone --non-interactive --agree-tos "${contact[@]}" -d "$DOMAIN" --keep-until-expiring
 sh "$HOOK"
+# The CA of Cloudflare's authenticated origin pulls, kept beside the certificate so later runs keep using it.
+[ -z "$ORIGIN_CA" ] || install -m 644 -g vibehash "$ORIGIN_CA" "$ORIGIN_KEPT"
+CLIENT_CA_ARGS=""
+[ ! -f "$ORIGIN_KEPT" ] || CLIENT_CA_ARGS="--tls-client-ca $ORIGIN_KEPT"
 
 # A Tor hidden service: Tor sends the .onion address's port 443 as it is (TCP) to the node's own HTTPS port, so TLS still
 # ends at the node. The node has no plain-HTTP port to point Tor at. Its certificate is for $DOMAIN, not the .onion name,
@@ -309,7 +354,7 @@ User=vibehash
 Group=vibehash
 EnvironmentFile=$ETC/env
 WorkingDirectory=$DATA
-ExecStart=$VH node --genesis $GENESIS --wallet $WALLET --data-dir $DATA/data --host 0.0.0.0 --port $PORT --announce $URL --tls-cert $ETC/tls/cert.pem --tls-key $ETC/tls/key.pem --model-access $MODEL_ACCESS $NODE_ARGS $ONION_ARGS
+ExecStart=$VH node --genesis $GENESIS --wallet $WALLET --data-dir $DATA/data --host 0.0.0.0 --port $PORT --announce $URL --tls-cert $ETC/tls/cert.pem --tls-key $ETC/tls/key.pem --model-access $MODEL_ACCESS $NODE_ARGS $ONION_ARGS $CLIENT_CA_ARGS
 Restart=always
 RestartSec=5
 RestartPreventExitStatus=42
@@ -341,8 +386,12 @@ for f in "${UNITS[@]}"; do
   sed -e "s|@URL@|$URL|g; s|@ETC@|$ETC|g; s|@DATA@|$DATA|g; s|@ALERT@|$ALERT|g; s|@SUFFIX@|$SUFFIX|g; s|@NAMEARG@|$NAMEARG|g" \
     "$HERE/$f" > "/etc/systemd/system/$installed"
 done
+if [ -n "$CF_ONLY" ]; then  # the weekly refresh of Cloudflare's ranges, alerting through this node's webhook
+  for f in "${CF_UNITS[@]}"; do sed -e "s|@ALERT@|$ALERT|g" "$HERE/$f" > "/etc/systemd/system/$f"; done
+fi
 systemctl daemon-reload
 systemctl enable --now "vibehash-backup$SUFFIX.timer" "vibehash-backup$SUFFIX.path" "vibehash-health$SUFFIX.timer" >/dev/null
+[ -z "$CF_ONLY" ] || systemctl enable --now vibehash-cloudflare.timer >/dev/null
 
 say "Checking it answers"
 for _ in $(seq 1 30); do
@@ -372,6 +421,8 @@ if status=$(curl -fsS "$URL/status" 2>/dev/null); then
   printf '    and put BACKUP_RCLONE_REMOTE=remote:bucket/path in %s/env.\n' "$ETC"
   printf '  - Put a Discord, Slack or ntfy webhook URL in ALERT_WEBHOOK= in %s/env to hear when a backup fails or the node stalls.\n' "$ETC"
   printf '  - Try it: systemctl start vibehash-backup%s.service; journalctl -u vibehash-backup%s -n 20\n' "$SUFFIX" "$SUFFIX"
+  [ -z "$CF_ONLY" ] || printf '  - Only Cloudflare can reach this server'"'"'s web ports (/usr/local/lib/vibehash/cloudflare-only.sh --off opens them).\n'
+  [ -n "$CLIENT_CA_ARGS" ] || [ -z "$BEHIND_CF" ] || printf '  - Behind Cloudflare: `vibehash tls origin-pull`, then --origin-pull-ca, lets in only your zone'"'"'s connections.\n'
   if [ -n "$MFA_NEW" ]; then
     MFA_URI=$("$VENV/bin/python" -c "import sys; from vibehash import nodeadmin; print(nodeadmin.otpauth_uri(sys.argv[1], sys.argv[2]))" "$VIBEHASH_ADMIN_MFA" "$DOMAIN")
     printf '  - Add the admin routes'"'"' authenticator key to an authenticator app (shown only now; it is also in %s/env):\n      %s\n' "$ETC" "$MFA_URI"
@@ -379,6 +430,7 @@ if status=$(curl -fsS "$URL/status" 2>/dev/null); then
   fi
 else
   echo "The node didn't answer. Its log says:"
+  [ -z "$CLIENT_CA_ARGS" ] || echo "(it takes the open internet only with Cloudflare's client certificate: is zone-level Authenticated Origin Pulls on?)"
   journalctl -u "$SERVICE" -n 30 --no-pager
   exit 1
 fi

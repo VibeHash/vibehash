@@ -108,3 +108,39 @@ See [Operating a node](operations.md) for upgrading a network with several valid
 The domain may point at Cloudflare's proxy instead of straight at the server. The script notices (Cloudflare answers `/cdn-cgi/trace` for the domain) and carries on. The record must still lead to this server: Cloudflare passes port 80 through for the certificate, and HTTPS on 443 or 8443 on to the node.
 
 Behind the proxy, connections come from Cloudflare's addresses, so the node's per-client rate limits count those rather than your users'.
+
+### Let only Cloudflare in
+
+With the proxy on, anyone who learns the server's address can still connect straight to it and skip Cloudflare: its DDoS protection, its rules, its blocks. Three steps close that. Each works on its own; take them in order.
+
+**1. Cloudflare's dashboard**, in your domain's zone:
+
+- SSL/TLS → Overview: **Full (strict)**. The node has a real certificate, so Cloudflare can check it.
+- Security → WAF → Custom rules: block other accounts' Workers, which otherwise reach your hostnames from Cloudflare's own addresses. Expression `(not cf.worker.upstream_zone in {"" "example.org"})` with your zone's name, action Block.
+
+**2. The firewall.** `--cloudflare-only` lets only Cloudflare's published address ranges reach ports 80, 443 and the node's `--port`:
+
+```bash
+sudo bash setup-node.sh --domain node.example.org --cloudflare-only
+```
+
+- A tailnet still reaches the ports (admins of a node behind Cloudflare come that way), and loopback, where Tor's hidden service connects, isn't touched. Neither is SSH.
+- A weekly timer, `vibehash-cloudflare.timer`, fetches Cloudflare's ranges again. A fetch that fails, or a list that looks wrong, changes nothing and sends an alert.
+- It's the server's firewall, so it covers every node on the server, and later runs keep it. `sudo /usr/local/lib/vibehash/cloudflare-only.sh --off` opens the ports to everyone again.
+- The script refuses a domain that points straight at the server, because every visitor would be turned away.
+
+**3. Your zone's certificate.** A firewall can only tell that a connection came from Cloudflare's network, and anyone can point their own Cloudflare account at your server's address. With authenticated origin pulls, Cloudflare presents a client certificate only your zone holds, and the node (`--tls-client-ca`) takes connections from the open internet only with it. Connections from the server itself (Tor) and from private networks (a tailnet) need none.
+
+1. Make the certificates, on any computer with Vibe Hash. The CA's own key is never written, so nobody can make another certificate it would accept:
+   ```bash
+   vibehash tls origin-pull --dir origin-pull
+   ```
+2. In Cloudflare first: SSL/TLS → Origin Server → Authenticated Origin Pulls. Upload `origin-pull-client.pem` and `origin-pull-client-key.pem` as the zone-level certificate, and turn zone-level on. A server that doesn't ask for a client certificate never gets one, so other origins in the zone carry on as before.
+3. Then the node: copy `origin-pull-ca.pem` to the server and run the script with `--origin-pull-ca origin-pull-ca.pem`. The CA is kept in `/etc/vibehash/tls/`, so later runs keep it. The script checks that the installed release has `--tls-client-ca` before it changes anything.
+4. Keep the client key in your password manager and delete the file.
+
+Take them in that order. A node that asks before Cloudflare sends the certificate turns every visitor away, and its log says so: `turned away ... that sent no client certificate`.
+
+The certificates last 730 days by default, and Cloudflare can send a notification 30 and 14 days before they expire. Before then, make a new set and give the node both CAs in one file (`cat old.pem new.pem`). Upload the new certificate to Cloudflare, then give the node the new CA alone.
+
+To stop, delete `/etc/vibehash/tls/origin-pull-ca.pem` and run the script again, then turn zone-level off in Cloudflare.

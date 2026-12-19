@@ -426,7 +426,12 @@ def cmd_node(a):
     limits = Limits.parse(a.rate_limit, local=a.rate_limit_local, max_connections=a.max_connections)
     if bool(a.tls_cert) != bool(a.tls_key):
         sys.exit("--tls-cert and --tls-key go together")
-    context = tls.server_context(a.tls_cert, a.tls_key) if a.tls_cert else None
+    if a.tls_client_ca and not a.tls_cert:
+        sys.exit("--tls-client-ca checks the client certificates of an HTTPS node: give --tls-cert and --tls-key too")
+    try:
+        context = tls.server_context(a.tls_cert, a.tls_key, a.tls_client_ca) if a.tls_cert else None
+    except tls.TLSError as e:
+        sys.exit(f"error: {e}")
     if a.device != "cpu":  # where the node replays the work nobody checked, and scores each round's model
         from . import compute
         try:
@@ -458,6 +463,9 @@ def cmd_node(a):
         fp = tls.cert_fingerprint(a.tls_cert)
         print(f"serving HTTPS; certificate sha256 fingerprint {fp}\n"
               f"if it's self-signed, workers trust it with: {prog()} setup --node https://ADDRESS:{a.port} --tls-fingerprint {fp}")
+        if a.tls_client_ca:
+            print(f"taking connections from the open internet only with a client certificate from {a.tls_client_ca} "
+                  "(authenticated origin pulls); this computer and private networks need none")
     if a.dataset:
         for path in a.dataset:
             print(f"dataset {path} -> {node.store.add_dataset(path)}")
@@ -491,6 +499,30 @@ def cmd_tls_cert(a):
 
 def cmd_tls_fingerprint(a):
     print(tls.cert_fingerprint(a.cert))
+
+
+def cmd_tls_origin_pull(a):
+    """The certificates for Cloudflare's authenticated origin pulls, and the order to put them in place: Cloudflare
+    first, then the node. A node that asks before Cloudflare sends the certificate turns every visitor away."""
+    if not tls.can_make_certs():
+        sys.exit("making these certificates needs the `cryptography` package (pip install cryptography)")
+    ca, client, key = (Path(a.dir) / name for name in tls.ORIGIN_PULL_FILES)
+    try:
+        ends = tls.make_origin_pull(a.dir, a.days)
+    except tls.TLSError as e:
+        sys.exit(f"error: {e}")
+    print(f"wrote {ca} (for the node), and {client} with its private key {key} (for Cloudflare)\n"
+          f"valid until {ends:%Y-%m-%d}\n\n"
+          "In this order:\n"
+          "  1. Cloudflare dashboard, your domain's zone: SSL/TLS -> Overview: the mode is Full (strict).\n"
+          "     SSL/TLS -> Origin Server -> Authenticated Origin Pulls: upload the certificate and its key as the\n"
+          "     zone-level certificate, and turn zone-level on.\n"
+          f"  2. Then the node: {prog()} node ... --tls-client-ca {_q(ca)}\n"
+          f"     (on a server set up by setup-node.sh: run it again with --origin-pull-ca {_q(ca)})\n"
+          f"  3. Keep the key only in your password manager, and delete {_q(key)} here.\n"
+          "The other way round, the node turns away every visitor until Cloudflare sends the certificate.\n"
+          f"Before {ends:%Y-%m-%d}, make a new set, give the node both CAs in one file (cat old new > both.pem), upload\n"
+          "the new certificate to Cloudflare, then give the node the new CA alone.")
 
 
 def pin_gpu(a) -> None:
@@ -2510,6 +2542,10 @@ def parser() -> argparse.ArgumentParser:
                         "Without --admin-mfa such a node refuses to start; this is for test rigs only")
     p.add_argument("--tls-cert", metavar="FILE", help="serve HTTPS with this PEM certificate (see `tls cert`)")
     p.add_argument("--tls-key", metavar="FILE", help="the certificate's private key")
+    p.add_argument("--tls-client-ca", metavar="FILE",
+                   help="take connections from the open internet only with a client certificate this CA signed: "
+                        "Cloudflare's authenticated origin pulls (see `tls origin-pull`). This computer and private "
+                        "networks (Tor's hidden service, a tailnet) need none")
 
     t = sub.add_parser("tls", help="HTTPS certificates for nodes").add_subparsers(dest="tcmd", required=True)
     p = t.add_parser("cert", help="make a self-signed certificate for a testnet node")
@@ -2520,6 +2556,11 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--days", type=int, default=365, help="days the certificate is valid (default 365)"); p.set_defaults(fn=cmd_tls_cert)
     p = t.add_parser("fingerprint", help="print a certificate's SHA-256 fingerprint, for setup --tls-fingerprint")
     p.add_argument("cert", help="the PEM certificate file"); p.set_defaults(fn=cmd_tls_fingerprint)
+    p = t.add_parser("origin-pull", help="make the certificates that let a node behind Cloudflare take only "
+                     "Cloudflare's connections (authenticated origin pulls)")
+    p.add_argument("--dir", default=".", help="folder to write them to (default: this one)")
+    p.add_argument("--days", type=int, default=730, help="days they are valid (default 730, as Cloudflare's example)")
+    p.set_defaults(fn=cmd_tls_origin_pull)
 
     p = sub.add_parser("worker", help="contribute compute and earn VIBE", description="Mine: train and check other "
                        "workers' units, and earn VIBE. One worker trains on one device. For several GPUs in one computer "

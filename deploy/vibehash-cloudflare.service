@@ -1,0 +1,16 @@
+# Installed by setup-node.sh --cloudflare-only, once per server (the firewall is the server's, not one node's).
+# cloudflare-only.sh lets only Cloudflare's current address ranges reach the nodes' web ports; it runs as root, since
+# it changes ufw's rules. A failed fetch changes nothing, and the alert says so.
+[Unit]
+Description=Let only Cloudflare's current addresses reach the Vibe Hash nodes' web ports
+After=network-online.target
+Wants=network-online.target
+OnFailure=@ALERT@%n.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/vibehash/cloudflare-only.sh
+TimeoutStartSec=5min
+NoNewPrivileges=true
+ProtectHome=true
+PrivateTmp=true

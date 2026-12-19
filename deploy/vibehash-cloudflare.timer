@@ -1,0 +1,11 @@
+# Installed by setup-node.sh --cloudflare-only (see vibehash-cloudflare.service).
+[Unit]
+Description=Refresh Cloudflare's address ranges in the firewall every week
+
+[Timer]
+OnCalendar=weekly
+RandomizedDelaySec=6h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

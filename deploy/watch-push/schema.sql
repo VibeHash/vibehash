@@ -1,7 +1,7 @@
 -- vibehash.org/watch's alerts and counts (worker.js). Apply with:
---   npx wrangler d1 execute vibehash-watch --remote --file schema.sql
+--   npx --no -- wrangler d1 execute vibehash-watch --remote --file schema.sql
 -- A database made before nicknames needs, once:
---   npx wrangler d1 execute vibehash-watch --remote --command "ALTER TABLE watches ADD COLUMN name TEXT"
+--   npx --no -- wrangler d1 execute vibehash-watch --remote --command "ALTER TABLE watches ADD COLUMN name TEXT"
 
 -- A phone that turned alerts on: its push endpoint (from the browser's push service) and whether it wants payments too.
 -- id is the hex SHA-256 of the endpoint: the service worker sends it to collect its messages.
