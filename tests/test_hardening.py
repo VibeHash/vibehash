@@ -190,11 +190,12 @@ class RecoveryWordsTests(unittest.TestCase):
             mnemonic.check("abandon abandon abandonn " + "abandon " * 8 + "about")
         with self.assertRaisesRegex(mnemonic.MnemonicError, "checksum"):
             mnemonic.check("abandon " * 12)
-        swapped = words.split()
+        # A 24-word checksum is 8 bits, so swapping two random words slips past it 1 time in 256. Swap words in a
+        # fixed BIP39 vector whose swap is known to fail, so the test can't fail by chance.
+        swapped = TREZOR[3][1].split()
         swapped[0], swapped[1] = swapped[1], swapped[0]
-        if swapped[0] != swapped[1]:
-            with self.assertRaises(mnemonic.MnemonicError):
-                mnemonic.check(" ".join(swapped))
+        with self.assertRaisesRegex(mnemonic.MnemonicError, "checksum"):
+            mnemonic.check(" ".join(swapped))
         with self.assertRaisesRegex(mnemonic.MnemonicError, "12, 15, 18, 21 or 24"):
             mnemonic.check("abandon " * 10 + "about")
         with self.assertRaises(mnemonic.MnemonicError):
