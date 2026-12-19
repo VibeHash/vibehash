@@ -3,7 +3,7 @@
 Run a node: serve the chain to workers, and validate if its wallet is a validator.
 
 ```
-vibehash node [-h] --genesis GENESIS --wallet WALLET --data-dir DATA_DIR [--host HOST] [--port PORT] [--peer URL] [--announce URL] [--onion ADDR.onion] [--model-access {public,owner}] [--dataset DATASET] [--device DEVICE] [--keep-rounds KEEP_ROUNDS] [--max-job-mb MB] [--register-s SECONDS] [--compute-s SECONDS] [--reveal-s SECONDS] [--verify-s SECONDS] [--min-fee MIN_FEE] [--rate-limit SPEC] [--rate-limit-local] [--max-connections MAX_CONNECTIONS] [--min-client VERSION] [--admin-token TOKEN] [--admin-mfa KEY] [--admin-allow-no-mfa] [--tls-cert FILE] [--tls-key FILE] [--tor] [--proxy URL] [--tor-mode {control-only,strict}]
+vibehash node [-h] --genesis GENESIS --wallet WALLET --data-dir DATA_DIR [--host HOST] [--port PORT] [--peer URL] [--announce URL] [--onion ADDR.onion] [--model-access {public,owner}] [--dataset DATASET] [--device DEVICE] [--keep-rounds KEEP_ROUNDS] [--max-job-mb MB] [--register-s SECONDS] [--compute-s SECONDS] [--reveal-s SECONDS] [--verify-s SECONDS] [--min-fee MIN_FEE] [--rate-limit SPEC] [--rate-limit-local] [--max-connections MAX_CONNECTIONS] [--min-client VERSION] [--admin-token TOKEN] [--admin-mfa KEY] [--admin-allow-no-mfa] [--tls-cert FILE] [--tls-key FILE] [--tls-client-ca FILE] [--tor] [--proxy URL] [--tor-mode {control-only,strict}]
 ```
 
 Flags:
@@ -35,6 +35,7 @@ Flags:
 - `--admin-allow-no-mfa`: UNSAFE: serve the admin routes on a --host other than this computer's with the token alone. Without --admin-mfa such a node refuses to start; this is for test rigs only.
 - `--tls-cert FILE`: serve HTTPS with this PEM certificate (see `tls cert`).
 - `--tls-key FILE`: the certificate's private key.
+- `--tls-client-ca FILE`: take connections from the open internet only with a client certificate this CA signed: Cloudflare's authenticated origin pulls (see `tls origin-pull`). This computer and private networks (Tor's hidden service, a tailnet) need none.
 - `--tor`: send this command's node traffic through Tor (a local Tor on 9050, or Tor Browser's on 9150), resolving the node's name inside Tor.
 - `--proxy URL`: send it through this SOCKS proxy instead: socks5h://HOST:PORT (socks5:// would resolve the node's name on this computer, so it is refused).
 - `--tor-mode {control-only,strict}`: control-only: JSON through the proxy, transfers of over 50 MB (checkpoints) direct; strict: everything through it, big transfers refused (default: strict for wallet, send, stake, unstake and job posting, else control-only).

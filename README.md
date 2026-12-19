@@ -703,6 +703,11 @@ scp -r deploy YOU@SERVER:
 ssh -t YOU@SERVER sudo bash deploy/setup-node.sh --domain node.vibehash.org
 ```
 
+Behind Cloudflare's proxy, `--cloudflare-only` lets only Cloudflare's
+addresses reach the web ports, and `--origin-pull-ca` makes the node take only
+your zone's connections from the open internet (`vibehash tls origin-pull`).
+Order and steps: [the node guide](docs/book/nodes/public-node.md#let-only-cloudflare-in).
+
 ### A second network on the same server
 
 One server can run another network's node beside the first: a staging

@@ -77,6 +77,17 @@ def is_loopback(ip: str) -> bool:
     return addr.is_loopback or bool(getattr(addr, "ipv4_mapped", None) and addr.ipv4_mapped.is_loopback)
 
 
+def from_open_internet(ip: str) -> bool:
+    """Whether a connection from `ip` came from the open internet: a global address. This computer (Tor's hidden
+    service), a private network and a tailnet (100.64.0.0/10) are not: nobody on the internet can send from them. An
+    address that can't be read counts as the internet."""
+    try:
+        addr = ipaddress.ip_address(ip.split("%")[0])
+    except ValueError:
+        return True
+    return (getattr(addr, "ipv4_mapped", None) or addr).is_global
+
+
 @dataclass
 class Limits:
     buckets: dict[str, tuple[float, float]] = field(default_factory=lambda: dict(BUCKETS))
@@ -251,6 +262,10 @@ class GuardedServer(ThreadingHTTPServer):
         self.limits = limits or Limits()
         self.limiter = RateLimiter(self.limits)
         self.tls = tls
+        # A context that asks for a client certificate (tls.server_context with client_ca, --tls-client-ca) means
+        # the open internet comes in only with one: Cloudflare's authenticated origin pulls (finish_request).
+        self.client_cert_required = tls is not None and tls.verify_mode != ssl.CERT_NONE
+        self._no_cert = [0, -math.inf]  # turned away for lacking one since the last log line, and when that was
         self._lock = threading.Lock()
         self._open: dict[str, int] = {}
         self._open_total = 0
@@ -335,9 +350,26 @@ class GuardedServer(ThreadingHTTPServer):
             log.debug("TLS handshake with %s failed: %s", client_address[0], e)
             return
         try:
+            if self.client_cert_required and conn.getpeercert(binary_form=True) is None \
+                    and from_open_internet(client_address[0]):
+                self._count_no_cert()
+                return  # (closed, below) before a byte of HTTP: it came around the proxy, not through it
             self.RequestHandlerClass(conn, client_address, self)
         finally:
             conn.close()
+
+    def _count_no_cert(self) -> None:
+        """A log line for the first, then one a minute at most, so a scan can't flood the log, yet a node that turns
+        everyone away (Cloudflare not sending the certificate yet) says so at once, where its operator looks."""
+        with self._lock:
+            self._no_cert[0] += 1
+            now = time.monotonic()
+            if now - self._no_cert[1] < 60:
+                return
+            n, self._no_cert[:] = self._no_cert[0], [0, now]
+        log.info("turned away %d connection%s from the open internet that sent no client certificate "
+                 "(--tls-client-ca). If that's everyone, Cloudflare isn't sending it: is zone-level "
+                 "authenticated origin pulls on?", n, "" if n == 1 else "s")
 
     def _turn_away(self, request, why: str) -> None:
         """A 503 straight from the accept loop, without a thread. The send never blocks (a new socket's buffer takes

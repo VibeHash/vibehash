@@ -6,8 +6,10 @@ trezor/python-mnemonic's vectors.json (passphrase "TREZOR"), SLIP-0010 from sato
 import contextlib
 import copy
 import hashlib
+import http.client
 import io
 import socket
+import ssl
 import threading
 import urllib.error
 import urllib.request
@@ -685,6 +687,73 @@ class TlsTests(Cli, unittest.TestCase):
             with self.assertRaises(SystemExit) as e:
                 cli.main(["tls", "cert", "--cert", str(self.home / "c3.pem"), "--key", str(self.home / "k3.pem"), "--host", "127.0.0.1"])
         self.assertIn("openssl req -x509", str(e.exception.code))
+
+    def https_get(self, node, client_cert=None) -> int:
+        """GET /status as a plain TLS client that checks the node's certificate and, if given, presents its own."""
+        host, port = node.server.server_address[:2]
+        ctx = ssl.create_default_context(cafile=str(self.cert))
+        if client_cert:
+            ctx.load_cert_chain(*map(str, client_cert))
+        conn = http.client.HTTPSConnection(host, port, context=ctx, timeout=10)
+        try:
+            conn.request("GET", "/status")
+            return conn.getresponse().status
+        finally:
+            conn.close()
+
+    def test_origin_pull_lets_the_open_internet_in_only_with_its_certificate(self):
+        pulls, other = self.home / "pulls", self.home / "other"
+        tls.make_origin_pull(pulls, days=30, bits=2048)
+        tls.make_origin_pull(other, days=30, bits=2048)
+        ca, client, key = (pulls / name for name in tls.ORIGIN_PULL_FILES)
+        context = tls.server_context(self.cert, self.key, client_ca=ca)
+        self.assertTrue(tls.asks_for_client_cert(context))
+        self.assertFalse(tls.asks_for_client_cert(tls.server_context(self.cert, self.key)))
+        node = start_node(self, self.GENESIS, tls=context)
+        # From this computer, as Tor's hidden service connects, no certificate is needed.
+        self.assertEqual(self.https_get(node), 200)
+        self.assertEqual(NodeClient(node.url, fingerprint=self.fp).status()["chain_id"], "tls-net")
+        with mock.patch.object(ratelimit, "from_open_internet", lambda ip: True):  # as if it came from the internet
+            self.assertEqual(self.https_get(node, (client, key)), 200)  # Cloudflare, holding the certificate
+            with self.assertRaises((OSError, http.client.HTTPException)):  # around Cloudflare: closed before any HTTP
+                self.https_get(node)
+            with self.assertRaises((OSError, http.client.HTTPException)):  # another CA's certificate: no handshake
+                self.https_get(node, (other / tls.ORIGIN_PULL_FILES[1], other / tls.ORIGIN_PULL_FILES[2]))
+            with self.assertRaises(NodeError):
+                NodeClient(node.url, fingerprint=self.fp, timeout=5).status()
+
+    def test_origin_pull_files_and_command(self):
+        out = self.run_cli("tls", "origin-pull", "--dir", self.home / "op", "--days", "30")
+        ca, client, key = (self.home / "op" / name for name in tls.ORIGIN_PULL_FILES)
+        for path in (ca, client, key):
+            self.assertTrue(path.is_file(), path)
+        self.assertNotIn("PRIVATE KEY", ca.read_text() + client.read_text())  # the CA's own key is never written
+        self.assertIn("PRIVATE KEY", key.read_text())
+        if os.name == "posix":
+            self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+        self.assertLess(out.index("Authenticated Origin Pulls"), out.index("--tls-client-ca"))  # Cloudflare first
+        self.assertIn("Full (strict)", out)
+        with self.assertRaisesRegex(tls.TLSError, "already exists"):
+            tls.make_origin_pull(self.home / "op", bits=2048)
+        with self.assertRaisesRegex(tls.TLSError, "client certificate CA"):
+            tls.server_context(self.cert, self.key, client_ca=self.home / "missing.pem")
+        genesis = self.home / "genesis.json"
+        genesis.write_text(json.dumps(self.GENESIS))
+        with self.assertRaises(SystemExit) as e:
+            cli.main(["node", "--genesis", str(genesis), "--wallet", "w.json", "--data-dir", str(self.home / "d"),
+                      "--tls-client-ca", str(ca)])
+        self.assertIn("--tls-cert", str(e.exception.code))
+
+
+class OpenInternetTests(unittest.TestCase):
+    def test_what_counts_as_the_open_internet(self):
+        """--tls-client-ca asks the open internet for Cloudflare's certificate, and nobody else: this computer (Tor),
+        private networks and a tailnet can't be reached from the internet, so they come in without one."""
+        for ip in ("1.1.1.1", "2606:4700:4700::1111", "::ffff:1.1.1.1", "not an address"):
+            self.assertTrue(ratelimit.from_open_internet(ip), ip)
+        for ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1", "10.1.2.3", "172.16.0.9", "192.168.1.20",
+                   "100.101.102.103", "fd7a:115c:a1e0::1", "fe80::1%eth0"):
+            self.assertFalse(ratelimit.from_open_internet(ip), ip)
 
 
 # --- issuance schedule -----------------------------------------------------------------------------
